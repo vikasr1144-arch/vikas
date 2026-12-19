@@ -10,11 +10,21 @@
     prefs: "vikas.prefs.v1",
   };
   const MAX_SAVED = 30;
+  const MAX_TRACK_CANDIDATES = 8;
+  const MAX_LOADED_MATCHES = 12;
+  // Bump when YouTube matching rules change so older cached matches are
+  // resolved again with the stricter matcher.
+  const TRACK_MATCH_VERSION = 2;
+  // YouTube error 101/150 means the uploader blocked embedded playback.
+  const FAILOVER_ERROR_CODES = new Set([101, 150]);
+  const ERROR_BURST_MS = 100;
 
   const state = {
     view: "home",
     saved: [],
     activePlaylist: null,
+    combinedSources: new Map(),
+    combinedCovers: new Map(),
     queue: [],
     index: -1,
     currentTrack: null,
@@ -39,12 +49,19 @@
     userSeeking: false,
     searchResults: [],
     searchLoading: false,
+    loadedMatches: [],
+    loadedMatchTotal: 0,
     playlistLoading: false,
     lastPlaylistId: null,
     installPrompt: null,
     startGuard: null,
     failures: 0,
     lastErrorAt: 0,
+    loadAttempt: 0,
+    errorHandledFor: -1,
+    candidateAttempts: 0,
+    failedVideoIds: new Set(),
+    videoMeta: new Map(),
     artQueue: new Set(),
     artRequested: new Set(),
     artTimer: null,
@@ -84,12 +101,17 @@
     searchInput: $("#search-input"),
     searchSubmit: $("#search-submit"),
     searchStatus: $("#search-status"),
+    loadedMatchesSection: $("#loaded-matches"),
+    loadedMatchesCount: $("#loaded-matches-count"),
+    loadedMatchList: $("#loaded-match-list"),
     searchResults: $("#search-results"),
     searchEmpty: $("#search-empty"),
     savedGrid: $("#saved-grid"),
     libraryEmpty: $("#library-empty"),
     libraryCount: $("#library-count"),
     clearSaved: $("#clear-saved"),
+    shuffleAll: $("#shuffle-all"),
+    shuffleAllCount: $("#shuffle-all-count"),
     libraryGoHome: $("#library-go-home"),
     installApp: $("#install-app"),
     tabs: $$(".tab"),
@@ -162,6 +184,15 @@
     return formatTime((track.duration || 0) / 1000);
   }
 
+  // Spotify durations are stored in milliseconds; YouTube-sourced tracks use
+  // seconds. Normalise to whole seconds for the /search exact-length filter.
+  function trackDurationSeconds(track) {
+    const raw = Number(track?.duration) || 0;
+    if (raw <= 0) return 0;
+    if (raw >= 10000) return Math.max(1, Math.round(raw / 1000));
+    return Math.max(1, Math.round(raw));
+  }
+
   function safeRead(key, fallback) {
     try {
       const raw = localStorage.getItem(key);
@@ -199,6 +230,8 @@
         key: track.key,
         spotifyId: track.spotifyId || null,
         videoId: track.videoId || null,
+        videoIds: Array.isArray(track.videoIds) ? track.videoIds.slice(0, MAX_TRACK_CANDIDATES) : [],
+        matchVersion: TRACK_MATCH_VERSION,
         title: track.title,
         artist: track.artist,
         album: track.album || "",
@@ -249,11 +282,25 @@
     const title = String(raw?.title || "Unknown track").trim();
     const artist = String(raw?.artist || raw?.channel || "Unknown artist").trim();
     const spotifyId = raw?.spotifyId ? String(raw.spotifyId) : null;
-    const videoId = raw?.videoId ? String(raw.videoId) : null;
+    const isYouTubeTrack = raw?.source === "youtube" || (!spotifyId && Boolean(raw?.videoId));
+    // Spotify tracks resolved by an older matcher are re-resolved on play with
+    // the strict duration/title matching rules.
+    const keepCachedMatch = isYouTubeTrack || Number(raw?.matchVersion) === TRACK_MATCH_VERSION;
+    const videoIds = [];
+    const addVideoId = (value) => {
+      const id = typeof value === "string" ? value.trim() : "";
+      if (id && !videoIds.includes(id) && videoIds.length < MAX_TRACK_CANDIDATES) videoIds.push(id);
+    };
+    if (keepCachedMatch) {
+      if (Array.isArray(raw?.videoIds)) raw.videoIds.forEach(addVideoId);
+      addVideoId(raw?.videoId);
+    }
+    const videoId = videoIds[0] || null;
     return {
       key: String(raw?.key || (videoId ? `yt-${videoId}` : `sp-${spotifyId || index}-${index}`)),
       spotifyId,
       videoId,
+      videoIds,
       title,
       artist,
       album: String(raw?.album || ""),
@@ -281,14 +328,17 @@
     };
   }
 
-  function loadStoredState() {
+  function readStoredPlaylists() {
     const stored = safeRead(STORAGE.saved, []);
-    if (Array.isArray(stored)) {
-      state.saved = stored
-        .filter((playlist) => playlist && playlist.id && Array.isArray(playlist.tracks) && playlist.tracks.length)
-        .slice(0, MAX_SAVED)
-        .map(normalizePlaylist);
-    }
+    if (!Array.isArray(stored)) return [];
+    return stored
+      .filter((playlist) => playlist && playlist.id && Array.isArray(playlist.tracks) && playlist.tracks.length)
+      .slice(0, MAX_SAVED)
+      .map(normalizePlaylist);
+  }
+
+  function loadStoredState() {
+    state.saved = readStoredPlaylists();
     const prefs = safeRead(STORAGE.prefs, {});
     state.shuffle = Boolean(prefs?.shuffle);
     state.lastPlaylistId = safeRead(STORAGE.last, null);
@@ -303,7 +353,10 @@
 
   function trackImageMarkup(track, className = "track-art-frame") {
     const needsArt = Boolean(track.spotifyId && !track.artwork);
-    const source = track.artwork || state.activePlaylist?.cover || LOGO;
+    const fallbackCover = state.mode === "combined"
+      ? state.combinedCovers.get(track.key)
+      : state.activePlaylist?.cover;
+    const source = track.artwork || fallbackCover || LOGO;
     return `<span class="cover-frame ${className}">
       <span class="cover-fallback" aria-hidden="true">V</span>
       <img src="${escapeAttr(source)}" alt="" loading="lazy"
@@ -381,33 +434,224 @@
       </div>
     `).join("");
     els.libraryEmpty.hidden = count > 0;
+    updateShuffleAllButton();
+    updateLoadedMatches();
     observeArtwork();
   }
 
   function renderSearchResults() {
     const results = state.searchResults;
-    els.searchResults.innerHTML = results.map((track, index) => `
-      <button class="result-row" type="button" data-search-index="${index}"
+    const loadedEntries = results.length ? collectLoadedEntries() : [];
+    els.searchResults.innerHTML = results.map((track, index) => {
+      const loadedEntry = loadedEntries.length ? findLoadedEntry(track, loadedEntries) : null;
+      const badge = loadedEntry
+        ? `<span class="loaded-badge" title="Already loaded in ${escapeAttr(loadedEntry.playlists.join(", "))}">In Playlist</span>`
+        : "";
+      return `
+      <button class="result-row${loadedEntry ? " is-loaded" : ""}" type="button" data-search-index="${index}"
         aria-label="Play ${escapeAttr(track.title)}">
         ${trackImageMarkup(track, "result-art-frame")}
         <span class="result-copy">
-          <span class="result-title">${escapeHTML(track.title)}</span>
+          <span class="result-title-row">
+            <span class="result-title">${escapeHTML(track.title)}</span>
+            ${badge}
+          </span>
           <span class="result-meta">${escapeHTML(track.artist)}</span>
         </span>
         <span class="result-duration">${escapeHTML(track.durationText || formatTime(track.duration))}</span>
       </button>
-    `).join("");
-    els.searchEmpty.hidden = results.length > 0 || state.searchLoading;
+    `;
+    }).join("");
     observeArtwork();
+    syncSearchEmpty();
   }
 
   function updateSearchStatus(message = "") {
     els.searchStatus.textContent = message;
     els.searchStatus.hidden = !message;
+    syncSearchEmpty();
+  }
+
+  function syncSearchEmpty() {
+    if (!els.searchEmpty) return;
+    const hasResults = state.searchResults.length > 0;
+    const hasLoadedMatches = state.loadedMatches.length > 0;
+    const hasStatus = Boolean(els.searchStatus?.textContent.trim());
+    els.searchEmpty.hidden = state.searchLoading || hasResults || hasLoadedMatches || hasStatus;
+  }
+
+  function normalizeLooseText(value) {
+    return String(value || "")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/&/g, " and ")
+      .replace(/[^\p{L}\p{N}]+/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function coreTitle(value) {
+    return normalizeLooseText(String(value || "")
+      .replace(/\([^()]*\)/g, " ")
+      .replace(/\[[^\[\]]*\]/g, " ")
+      .replace(/\s+-\s+(?:official|lyrics?|audio|video|music video|visualizer|remaster\w*|live|hd|4k)\b.*$/i, " "));
+  }
+
+  function coreArtist(value) {
+    return normalizeLooseText(String(value || "")
+      .replace(/\s*-\s*topic\s*$/i, " ")
+      .replace(/\s+vevo\s*$/i, " "));
+  }
+
+  function collectLoadedEntries() {
+    // state.saved mirrors localStorage after init; fall back to localStorage
+    // itself when memory is empty so the saved playlists are always checked.
+    const playlists = state.saved.length ? state.saved : readStoredPlaylists();
+    const entries = [];
+    const byIdentity = new Map();
+    for (const playlist of playlists) {
+      const playlistName = playlist.name || "Playlist";
+      for (const track of playlist.tracks || []) {
+        const identity = trackIdentity(track)
+          || `loose:${coreTitle(track.title)}|${coreArtist(track.artist)}`;
+        if (!identity || identity === "loose:|") continue;
+        let entry = byIdentity.get(identity);
+        if (!entry) {
+          entry = { identity, track, playlist, playlists: [playlistName] };
+          byIdentity.set(identity, entry);
+          entries.push(entry);
+        } else if (!entry.playlists.includes(playlistName)) {
+          entry.playlists.push(playlistName);
+        }
+      }
+    }
+    return entries;
+  }
+
+  function findLoadedEntry(track, entries) {
+    if (!track || !entries?.length) return null;
+    const identity = trackIdentity(track);
+    if (identity) {
+      const direct = entries.find((entry) => entry.identity === identity);
+      if (direct) return direct;
+    }
+    const title = coreTitle(track.title);
+    if (!title) return null;
+    const rawTitle = normalizeLooseText(track.title);
+    const artist = coreArtist(track.artist);
+    let sameTitleFallback = null;
+    for (const entry of entries) {
+      const entryTitle = coreTitle(entry.track.title);
+      if (!entryTitle) continue;
+      const titleExact = title === entryTitle;
+      const titleClose = titleExact
+        || (entryTitle.length >= 4 && title.includes(entryTitle))
+        || (title.length >= 4 && entryTitle.includes(title));
+      if (!titleClose) continue;
+      const entryArtist = coreArtist(entry.track.artist);
+      const artistClose = Boolean(artist && entryArtist && (
+        artist === entryArtist || artist.includes(entryArtist) || entryArtist.includes(artist)
+      ));
+      // "Artist - Title (Lyric Video)" uploads come from third-party channels,
+      // but the title itself names both the loaded title and loaded artist.
+      const resultNamesArtist = Boolean(
+        entryArtist && entryArtist.length >= 3 && rawTitle.includes(entryArtist)
+      );
+      if (artistClose || resultNamesArtist) return entry;
+      if (titleExact && !sameTitleFallback) sameTitleFallback = entry;
+    }
+    return sameTitleFallback;
+  }
+
+  function loadedMatchArtMarkup(entry) {
+    const track = entry.track;
+    const source = track.artwork || entry.playlist.cover || LOGO;
+    const needsArt = Boolean(track.spotifyId && !track.artwork);
+    return `<span class="cover-frame loaded-match-art">
+      <span class="cover-fallback" aria-hidden="true">V</span>
+      <img src="${escapeAttr(source)}" alt="" loading="lazy"
+        ${needsArt ? `data-needs-art="true" data-spotify-id="${escapeAttr(track.spotifyId)}"` : ""}
+        onerror="this.remove()">
+    </span>`;
+  }
+
+  function loadedMatchMarkup(entry, index) {
+    const track = entry.track;
+    const playlistLabel = entry.playlists.join(" · ");
+    return `
+      <button class="loaded-match-row" type="button" data-loaded-match-index="${index}"
+        aria-label="Play ${escapeAttr(track.title)} by ${escapeAttr(track.artist)} from ${escapeAttr(playlistLabel)}">
+        ${loadedMatchArtMarkup(entry)}
+        <span class="loaded-match-copy">
+          <span class="loaded-match-title-row">
+            <span class="loaded-match-title">${escapeHTML(track.title)}</span>
+            <span class="loaded-badge" title="Already loaded in ${escapeAttr(playlistLabel)}">In Playlist</span>
+          </span>
+          <span class="loaded-match-meta">${escapeHTML(track.artist)} · ${escapeHTML(playlistLabel)}</span>
+        </span>
+        <span class="loaded-match-duration">${escapeHTML(formatTrackDuration(track))}</span>
+      </button>`;
+  }
+
+  function renderLoadedMatches() {
+    if (!els.loadedMatchesSection) return;
+    const matches = state.loadedMatches;
+    const total = state.loadedMatchTotal;
+    els.loadedMatchesSection.hidden = matches.length === 0;
+    if (!matches.length) {
+      els.loadedMatchList.innerHTML = "";
+      els.loadedMatchesCount.textContent = "";
+      syncSearchEmpty();
+      return;
+    }
+    els.loadedMatchesCount.textContent = total > matches.length
+      ? `${matches.length} of ${total} matches`
+      : `${total} ${total === 1 ? "match" : "matches"}`;
+    els.loadedMatchList.innerHTML = matches.map(loadedMatchMarkup).join("");
+    observeArtwork();
+    syncSearchEmpty();
+  }
+
+  function updateLoadedMatches(rawQuery = els.searchInput?.value || "") {
+    if (!els.loadedMatchesSection) return;
+    const tokens = normalizeLooseText(rawQuery).split(" ").filter(Boolean);
+    if (!tokens.length) {
+      state.loadedMatches = [];
+      state.loadedMatchTotal = 0;
+      renderLoadedMatches();
+      return;
+    }
+    const matches = collectLoadedEntries().filter((entry) => {
+      const haystack = normalizeLooseText(`${entry.track.title} ${entry.track.artist}`);
+      return tokens.every((token) => haystack.includes(token));
+    });
+    state.loadedMatchTotal = matches.length;
+    state.loadedMatches = matches.slice(0, MAX_LOADED_MATCHES);
+    renderLoadedMatches();
+  }
+
+  function playLoadedEntry(index) {
+    const entry = state.loadedMatches[index];
+    const playlist = entry?.playlist;
+    if (!entry || !playlist?.tracks?.length) return;
+    if (!playlist.tracks.some((track) => track.key === entry.track.key)) return;
+    if (state.activePlaylist?.id !== playlist.id) {
+      state.activePlaylist = playlist;
+      state.lastPlaylistId = playlist.id;
+      safeWrite(STORAGE.last, playlist.id);
+      renderPlaylist();
+    }
+    playPlaylistTrack(entry.track.key);
   }
 
   function currentCover() {
-    return state.currentTrack?.artwork || state.activePlaylist?.cover || LOGO;
+    const track = state.currentTrack;
+    if (track?.artwork) return track.artwork;
+    if (state.mode === "combined" && track) {
+      return state.combinedCovers.get(track.key) || LOGO;
+    }
+    return state.activePlaylist?.cover || LOGO;
   }
 
   function setImage(image, source) {
@@ -435,7 +679,14 @@
     els.miniArtist.textContent = track.artist;
     els.nowTitle.textContent = track.title;
     els.nowArtist.textContent = track.artist;
-    els.nowSource.textContent = state.mode === "search" ? "Related stream" : "Playlist";
+    if (state.mode === "search") {
+      els.nowSource.textContent = "Related stream";
+    } else if (state.mode === "combined") {
+      const source = state.combinedSources.get(track.key);
+      els.nowSource.textContent = source ? `All Playlists · ${source}` : "All Playlists";
+    } else {
+      els.nowSource.textContent = state.activePlaylist?.name || "Playlist";
+    }
     const playing = state.playing && !state.buffering;
     playIcons.forEach(([button]) => {
       button.classList.toggle("is-playing", playing);
@@ -617,7 +868,7 @@
     stopTicker();
     state.activePlaylist = playlist;
     state.mode = "playlist";
-    state.queue = playlist.tracks.slice();
+    state.queue = state.shuffle ? shuffleArray(playlist.tracks) : playlist.tracks.slice();
     state.index = -1;
     state.currentTrack = null;
     state.playing = false;
@@ -654,6 +905,47 @@
     playQueueIndex(0);
   }
 
+  function playCombinedShuffle() {
+    const combined = collectCombinedTracks();
+    if (!combined.tracks.length) {
+      toast("Load at least two playlists first.", "error");
+      return;
+    }
+    window.clearTimeout(state.startGuard);
+    state.currentRequest += 1;
+    state.relatedRequestId += 1;
+    state.relatedLoading = false;
+    state.relatedPromise = null;
+    if (state.player && state.ytReady) {
+      try { state.player.stopVideo(); } catch { /* no-op */ }
+    }
+    stopTicker();
+    // Combined mode is strict: it is not "search", so the related/radio
+    // pipeline is never allowed to append tracks to this queue.
+    state.mode = "combined";
+    state.queue = shuffleArray(combined.tracks);
+    state.index = -1;
+    state.currentTrack = null;
+    state.playing = false;
+    state.buffering = false;
+    state.currentTime = 0;
+    state.duration = 0;
+    state.endedPending = false;
+    state.relatedFor = null;
+    state.failures = 0;
+    state.shuffle = true;
+    state.combinedSources = combined.sources;
+    state.combinedCovers = combined.covers;
+    persistPrefs();
+    renderPlayer();
+    renderQueue();
+    updateTrackRows();
+    updateShuffleUI();
+    playQueueIndex(0);
+    openNowPlaying();
+    toast(`Shuffling ${combined.tracks.length} songs from ${state.saved.length} playlists.`);
+  }
+
   async function loadPlaylistFromUrl(rawUrl) {
     if (state.playlistLoading) return;
     const url = rawUrl.trim();
@@ -670,7 +962,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url }),
-      }, 25000);
+      }, 55000);
       const playlist = normalizePlaylist(data.playlist);
       if (!playlist.id || !playlist.tracks.length) {
         throw new Error("That playlist did not contain any playable tracks.");
@@ -700,6 +992,7 @@
     state.searchResults = [];
     els.searchEmpty.hidden = true;
     els.searchResults.innerHTML = "";
+    updateLoadedMatches(clean);
     updateSearchStatus("Searching…");
     els.searchSubmit.disabled = true;
     try {
@@ -707,6 +1000,7 @@
       state.searchResults = (data.results || []).map((result, index) => normalizeTrack({
         key: `yt-${result.videoId}`,
         videoId: result.videoId,
+        videoIds: Array.isArray(result.videoIds) ? result.videoIds : [result.videoId],
         title: result.title,
         artist: result.channel,
         artwork: result.artwork,
@@ -723,6 +1017,7 @@
     } finally {
       state.searchLoading = false;
       els.searchSubmit.disabled = false;
+      syncSearchEmpty();
     }
   }
 
@@ -776,6 +1071,57 @@
     return result;
   }
 
+  function normalizeMatchText(value) {
+    return String(value || "").toLowerCase().replace(/\s+/g, " ").trim();
+  }
+
+  function trackIdentity(track) {
+    const spotifyId = String(track?.spotifyId || "").trim();
+    if (spotifyId) return `spotify:${spotifyId}`;
+    const title = normalizeMatchText(track?.title);
+    if (!title) return "";
+    return `text:${title}|${normalizeMatchText(track?.artist)}`;
+  }
+
+  // Merge every playlist in the Library into one deduplicated track list.
+  // The source track objects are kept so strict matching, cached video IDs and
+  // artwork updates continue to flow through the existing playback pipeline.
+  function collectCombinedTracks() {
+    const seenTracks = new Set();
+    const usedKeys = new Set();
+    const tracks = [];
+    const sources = new Map();
+    const covers = new Map();
+    for (const playlist of state.saved) {
+      const playlistName = playlist.name || "Playlist";
+      for (const source of playlist.tracks || []) {
+        const identity = trackIdentity(source);
+        if (!identity || seenTracks.has(identity)) continue;
+        seenTracks.add(identity);
+        let track = source;
+        let key = String(track?.key || "");
+        if (!key || usedKeys.has(key)) {
+          // Two unidentified tracks can share a generated key; keep them both
+          // playable by giving the combined copy a unique key.
+          key = `combined-${tracks.length}-${identity}`;
+          track = { ...source, key };
+        }
+        usedKeys.add(key);
+        tracks.push(track);
+        sources.set(key, playlistName);
+        covers.set(key, playlist.cover || null);
+      }
+    }
+    return { tracks, sources, covers };
+  }
+
+  function updateShuffleAllButton() {
+    if (!els.shuffleAll) return;
+    const count = collectCombinedTracks().tracks.length;
+    els.shuffleAll.hidden = state.saved.length < 2 || count === 0;
+    els.shuffleAllCount.textContent = `(${count} ${count === 1 ? "song" : "songs"})`;
+  }
+
   function restoreLastPlaylist() {
     const lastId = state.lastPlaylistId;
     if (!lastId) return;
@@ -817,6 +1163,7 @@
     if (state.currentTrack?.artwork) {
       setImage(els.miniArt, currentCover());
       setImage(els.nowArt, currentCover());
+      updateMediaSessionMetadata();
     }
     schedulePersist();
   }
@@ -940,7 +1287,7 @@
             modestbranding: 1,
             rel: 0,
             iv_load_policy: 3,
-            origin: `${window.location.protocol}//${window.location.host}`,
+            origin: window.location.origin,
           },
           events: {
             onReady: (event) => {
@@ -1019,34 +1366,163 @@
   function handleYouTubeError(event) {
     if (!state.currentTrack) return;
     const now = Date.now();
-    if (now - state.lastErrorAt < 700) return;
+    // Ignore duplicate callbacks for a load we already handled and any stale
+    // callback belonging to the load we just abandoned for a fallback.
+    if (state.errorHandledFor === state.loadAttempt) return;
+    if (now - state.lastErrorAt < ERROR_BURST_MS) return;
+    state.errorHandledFor = state.loadAttempt;
     state.lastErrorAt = now;
+    const code = Number(event?.data);
     window.clearTimeout(state.startGuard);
     state.playing = false;
     state.buffering = false;
     stopTicker();
+    console.warn("YouTube player error", code);
+    // 101/150 mean this particular upload refuses embedding. Try the next
+    // candidate for the same song before giving up on the track.
+    if (FAILOVER_ERROR_CODES.has(code) && retryNextCandidate()) {
+      return;
+    }
     renderPlayer();
     updateTrackRows();
-    const code = event?.data;
-    console.warn("YouTube player error", code);
     handlePlaybackFailure("This track can’t be played here. Moving on.");
+  }
+
+  function trackCandidates(track) {
+    const ids = [];
+    const add = (value) => {
+      const id = typeof value === "string" ? value.trim() : "";
+      if (id && !ids.includes(id)) ids.push(id);
+    };
+    if (Array.isArray(track?.videoIds)) track.videoIds.forEach(add);
+    add(track?.videoId);
+    return ids.slice(0, MAX_TRACK_CANDIDATES);
+  }
+
+  function startVideoLoad(videoId) {
+    if (!state.player || !state.ytReady || !videoId) return false;
+    window.clearTimeout(state.startGuard);
+    state.loadAttempt += 1;
+    state.loadedVideoId = videoId;
+    state.currentTime = 0;
+    state.playing = false;
+    state.buffering = true;
+    renderPlayer();
+    updateTrackRows();
+    try {
+      state.player.loadVideoById({ videoId, startSeconds: 0 });
+    } catch {
+      state.buffering = false;
+      renderPlayer();
+      return false;
+    }
+    const requestId = state.currentRequest;
+    state.startGuard = window.setTimeout(() => {
+      if (requestId !== state.currentRequest || state.loadedVideoId !== videoId || state.playing) return;
+      let playerState = null;
+      try { playerState = state.player.getPlayerState(); } catch { /* no-op */ }
+      if (playerState === window.YT?.PlayerState?.PLAYING || playerState === window.YT?.PlayerState?.BUFFERING) return;
+      state.buffering = false;
+      renderPlayer();
+      toast("Tap play to start playback.");
+    }, 6500);
+    return true;
+  }
+
+  function retryNextCandidate() {
+    const track = state.currentTrack;
+    if (!track || !state.player || !state.ytReady) return false;
+    const candidates = trackCandidates(track);
+    if (candidates.length < 2) return false;
+    const failed = state.failedVideoIds;
+    if (state.loadedVideoId) failed.add(state.loadedVideoId);
+    // Retry guard: each upload of the song is tried at most once per play and
+    // the number of fallbacks is capped by the candidate list length, so a
+    // song whose candidates all fail falls through to the normal skip.
+    if (state.candidateAttempts >= candidates.length - 1) return false;
+    const currentIndex = candidates.indexOf(state.loadedVideoId);
+    let nextId = null;
+    if (currentIndex >= 0) {
+      for (let step = 1; step < candidates.length; step += 1) {
+        const candidate = candidates[(currentIndex + step) % candidates.length];
+        if (!failed.has(candidate)) {
+          nextId = candidate;
+          break;
+        }
+      }
+    } else {
+      nextId = candidates.find((candidate) => !failed.has(candidate)) || null;
+    }
+    if (!nextId) return false;
+    state.candidateAttempts += 1;
+    track.videoIds = candidates;
+    track.videoId = nextId;
+    schedulePersist();
+    const meta = state.videoMeta.get(nextId);
+    if (meta) {
+      const durationLabel = meta.durationText || formatTime(meta.duration || 0);
+      console.info(
+        `Retrying “${track.title}” with "${meta.title}" | duration: ${durationLabel} (${meta.duration}s) | videoId: ${nextId}`,
+      );
+    } else {
+      console.info(`Retrying “${track.title}” with another YouTube upload.`);
+    }
+    return startVideoLoad(nextId);
   }
 
   function resolveVideoId(track) {
     if (!track) return Promise.reject(new Error("No track selected."));
-    if (track.videoId) return Promise.resolve(track.videoId);
+    if (track.videoId) {
+      track.videoIds = trackCandidates(track);
+      return Promise.resolve(track.videoId);
+    }
     if (state.resolvePromises.has(track.key)) return state.resolvePromises.get(track.key);
     const query = [track.title, track.artist].filter(Boolean).join(" ");
-    const promise = apiJSON(
-      `/search?q=${encodeURIComponent(query)}&limit=6&resolve=1`,
-      {},
-      20000,
-    ).then((data) => {
-      const videoId = data.bestVideoId || data.results?.[0]?.videoId;
-      if (!videoId) throw new Error("No YouTube match was found for this track.");
-      track.videoId = videoId;
+    const seconds = trackDurationSeconds(track);
+    const params = new URLSearchParams({
+      q: query,
+      limit: String(MAX_TRACK_CANDIDATES),
+      resolve: "1",
+      title: track.title || "",
+      artist: track.artist || "",
+    });
+    if (seconds > 0) params.set("duration", String(seconds));
+    const promise = apiJSON(`/search?${params.toString()}`, {}, 20000).then((data) => {
+      const candidates = [];
+      const metaById = new Map();
+      const add = (value) => {
+        const id = typeof value === "string" ? value.trim() : "";
+        if (id && !candidates.includes(id)) candidates.push(id);
+      };
+      if (Array.isArray(data.results)) {
+        data.results.forEach((result) => {
+          if (result?.videoId) {
+            metaById.set(result.videoId, result);
+            state.videoMeta.set(result.videoId, result);
+          }
+        });
+      }
+      if (Array.isArray(data.videoIds)) data.videoIds.forEach(add);
+      if (Array.isArray(data.results)) {
+        data.results.forEach((result) => {
+          if (Array.isArray(result?.videoIds)) result.videoIds.forEach(add);
+          add(result?.videoId);
+        });
+      }
+      add(data.videoId);
+      add(data.bestVideoId);
+      if (!candidates.length) throw new Error("No exact match was found for this song.");
+      track.videoIds = candidates.slice(0, MAX_TRACK_CANDIDATES);
+      track.videoId = track.videoIds[0];
+      const matched = metaById.get(track.videoId) || data.results?.[0] || {};
+      if (matched.videoId) state.videoMeta.set(matched.videoId, matched);
+      const matchedSeconds = Number(matched.duration) || seconds;
+      const durationLabel = matched.durationText || formatTime(matchedSeconds);
+      console.info(
+        `[VIKAS] Matched YouTube video: "${matched.title || track.title}" | duration: ${durationLabel} (${matchedSeconds}s) | videoId: ${track.videoId}`,
+      );
       schedulePersist();
-      return videoId;
+      return track.videoId;
     }).finally(() => {
       state.resolvePromises.delete(track.key);
     });
@@ -1066,7 +1542,9 @@
       });
     }
     if (next.spotifyId && !next.artwork) queueArtwork(next.spotifyId);
-    const preview = next.artwork || state.activePlaylist?.cover;
+    const preview = next.artwork || (state.mode === "combined"
+      ? state.combinedCovers.get(next.key)
+      : state.activePlaylist?.cover);
     if (preview) {
       const image = new Image();
       image.src = preview;
@@ -1114,6 +1592,7 @@
           additions.push(normalizeTrack({
             key: `yt-${result.videoId}`,
             videoId: result.videoId,
+            videoIds: Array.isArray(result.videoIds) ? result.videoIds : [result.videoId],
             title: result.title,
             artist: result.artist || result.channel || "YouTube",
             artwork: result.artwork,
@@ -1175,6 +1654,9 @@
     state.currentTime = 0;
     state.endedPending = false;
     state.loadedVideoId = null;
+    state.failedVideoIds = new Set();
+    state.candidateAttempts = 0;
+    state.errorHandledFor = -1;
     state.duration = track.duration ? (track.duration > 10000 ? track.duration / 1000 : track.duration) : 0;
     renderPlayer();
     renderQueue();
@@ -1183,20 +1665,8 @@
     try {
       const [videoId] = await Promise.all([resolveVideoId(track), ensurePlayer()]);
       if (requestId !== state.currentRequest) return;
-      state.loadedVideoId = videoId;
-      state.buffering = true;
-      renderPlayer();
-      state.player.loadVideoById({ videoId, startSeconds: 0 });
-      state.startGuard = window.setTimeout(() => {
-        if (requestId !== state.currentRequest || state.playing) return;
-        let playerState = null;
-        try { playerState = state.player.getPlayerState(); } catch { /* no-op */ }
-        if (playerState === window.YT?.PlayerState?.PLAYING || playerState === window.YT?.PlayerState?.BUFFERING) return;
-        if (state.playing) return;
-        state.buffering = false;
-        renderPlayer();
-        toast("Tap play to start playback.");
-      }, 6500);
+      track.videoIds = trackCandidates(track);
+      startVideoLoad(videoId);
       prefetchNext();
       if (state.mode === "search") maybeQueueRelated();
       updateMediaSessionMetadata();
@@ -1384,23 +1854,33 @@
   function toggleShuffle() {
     state.shuffle = !state.shuffle;
     if (state.mode === "playlist" && state.activePlaylist?.tracks?.length) {
-      if (state.currentTrack && state.queue.length) {
-        if (state.shuffle) {
-          const played = state.queue.slice(0, state.index + 1);
-          const upcoming = shuffleArray(state.queue.slice(state.index + 1));
-          state.queue = [...played, ...upcoming];
+      const playlistTracks = state.activePlaylist.tracks;
+      const currentKey = state.currentTrack?.key || null;
+      if (state.shuffle) {
+        // Fresh Fisher-Yates shuffle across ALL loaded playlist tracks: keep
+        // the current song first, then every other track exactly once.
+        if (currentKey) {
+          const current = playlistTracks.find((track) => track.key === currentKey) || state.currentTrack;
+          state.queue = [current, ...shuffleArray(playlistTracks.filter((track) => track.key !== currentKey))];
+          state.index = 0;
         } else {
-          const currentKey = state.currentTrack.key;
-          state.queue = state.activePlaylist.tracks.slice();
-          const restoredIndex = state.queue.findIndex((track) => track.key === currentKey);
-          state.index = restoredIndex >= 0 ? restoredIndex : -1;
-          if (state.index < 0) state.currentTrack = null;
+          state.queue = shuffleArray(playlistTracks);
+          state.index = -1;
         }
-      } else if (state.shuffle) {
-        state.queue = shuffleArray(state.activePlaylist.tracks);
       } else {
-        state.queue = state.activePlaylist.tracks.slice();
+        state.queue = playlistTracks.slice();
+        if (currentKey) {
+          const restoredIndex = state.queue.findIndex((track) => track.key === currentKey);
+          state.index = restoredIndex;
+          if (restoredIndex < 0) state.currentTrack = null;
+        } else {
+          state.index = -1;
+        }
       }
+    } else if (state.mode === "combined" && state.currentTrack) {
+      const played = state.queue.slice(0, state.index + 1);
+      const upcoming = state.shuffle ? shuffleArray(state.queue.slice(state.index + 1)) : state.queue.slice(state.index + 1);
+      state.queue = [...played, ...upcoming];
     } else if (state.mode === "search" && state.currentTrack) {
       const played = state.queue.slice(0, state.index + 1);
       const upcoming = state.shuffle ? shuffleArray(state.queue.slice(state.index + 1)) : state.queue.slice(state.index + 1);
@@ -1420,11 +1900,18 @@
     if (state.player && state.ytReady && state.mode !== "playlist") {
       try { state.player.stopVideo(); } catch { /* no-op */ }
     }
+    // Strict Playlist Mode: cancel any pending Search-mode related request so
+    // playlist playback can never be extended with radio tracks.
     state.mode = "playlist";
+    state.relatedRequestId += 1;
+    state.relatedLoading = false;
+    state.relatedPromise = null;
     state.relatedFor = null;
     state.endedPending = false;
     state.failures = 0;
     if (state.shuffle) {
+      // Fisher-Yates over every other playlist track: the clicked song plays
+      // first and nothing repeats until the whole playlist has played.
       const others = shuffleArray(playlist.tracks.filter((item) => item.key !== key));
       state.queue = [track, ...others];
       state.index = 0;
@@ -1442,16 +1929,22 @@
 
   function updateMediaSessionMetadata() {
     if (!("mediaSession" in navigator) || !state.currentTrack) return;
-    if (state.mediaSessionKey === state.currentTrack.key) return;
-    state.mediaSessionKey = state.currentTrack.key;
+    const artwork = currentCover();
+    const album = state.mode === "search"
+      ? "VIKAS related stream"
+      : state.mode === "combined"
+        ? "All Playlists"
+        : (state.activePlaylist?.name || "VIKAS");
+    const key = `${state.currentTrack.key}|${artwork}|${album}`;
+    if (state.mediaSessionKey === key) return;
+    state.mediaSessionKey = key;
     try {
-      const artwork = currentCover();
       const artworkUrl = new URL(artwork, window.location.href).href;
       navigator.mediaSession.metadata = new window.MediaMetadata({
         title: state.currentTrack.title,
         artist: state.currentTrack.artist,
-        album: state.mode === "search" ? "VIKAS related stream" : (state.activePlaylist?.name || "VIKAS"),
-        artwork: [{ src: artworkUrl, sizes: "512x512" }],
+        album,
+        artwork: [{ src: artworkUrl, sizes: "512x512", type: "image/jpeg" }],
       });
     } catch {
       // Media Session is optional.
@@ -1479,9 +1972,37 @@
 
   function setupMediaSession() {
     if (!("mediaSession" in navigator)) return;
+    state.mediaSessionReady = true;
     const handlers = {
-      play: () => { if (!state.playing) togglePlayback(); },
-      pause: () => { if (state.playing) togglePlayback(); },
+      // Lock-screen / headset controls drive the YouTube player directly.
+      play: () => {
+        if (!state.currentTrack) {
+          togglePlayback();
+          return;
+        }
+        if (!state.player || !state.ytReady) {
+          playQueueIndex(Math.max(0, state.index));
+          return;
+        }
+        try {
+          const playerState = state.player.getPlayerState();
+          const YTState = window.YT?.PlayerState || {};
+          if (playerState === YTState.PLAYING || playerState === YTState.BUFFERING) return;
+          if (playerState === YTState.ENDED) {
+            state.currentTime = 0;
+            state.player.seekTo(0, true);
+          }
+          state.buffering = true;
+          renderPlayer();
+          state.player.playVideo();
+        } catch {
+          togglePlayback();
+        }
+      },
+      pause: () => {
+        if (!state.player || !state.ytReady) return;
+        try { state.player.pauseVideo(); } catch { /* no-op */ }
+      },
       previoustrack: previousTrack,
       nexttrack: nextTrack,
       seekbackward: (details) => seekTo(Math.max(0, (state.currentTime || 0) - (details.seekOffset || 10))),
@@ -1670,11 +2191,23 @@
     els.playlistPlay.addEventListener("click", startPlaylistFromStart);
     els.playlistShuffle.addEventListener("click", toggleShuffle);
     els.nowShuffle.addEventListener("click", toggleShuffle);
+    els.shuffleAll.addEventListener("click", playCombinedShuffle);
 
     els.searchForm.addEventListener("submit", (event) => {
       event.preventDefault();
       els.searchInput.blur();
       runSearch(els.searchInput.value);
+    });
+    const handleSearchTyping = () => {
+      if (!state.searchLoading) updateSearchStatus("");
+      updateLoadedMatches(els.searchInput.value);
+    };
+    els.searchInput.addEventListener("input", handleSearchTyping);
+    els.searchInput.addEventListener("search", handleSearchTyping);
+    els.loadedMatchList.addEventListener("click", (event) => {
+      const row = event.target.closest("[data-loaded-match-index]");
+      if (!row) return;
+      playLoadedEntry(Number(row.dataset.loadedMatchIndex));
     });
     els.searchResults.addEventListener("click", (event) => {
       const row = event.target.closest("[data-search-index]");
@@ -1764,7 +2297,7 @@
 
   function registerServiceWorker() {
     if (!("serviceWorker" in navigator) || window.location.protocol === "file:") return;
-    navigator.serviceWorker.register("/sw.js").catch(() => {
+    navigator.serviceWorker.register("/sw.js?v=2").catch(() => {
       // The app remains fully usable without offline caching.
     });
   }
