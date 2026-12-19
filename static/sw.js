@@ -1,5 +1,5 @@
 /* VIKAS service worker: app shell only. Audio and API calls always use the network. */
-const CACHE_NAME = "vikas-shell-v3";
+const CACHE_NAME = "vikas-shell-v4";
 const SHELL = [
   "/",
   "/static/css/app.css",
