@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0E0E10">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="VIKAS is a quiet, fast music player for public Spotify playlists.">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="VIKAS">
+  <title>VIKAS — Music</title>
+  <link rel="icon" href="/static/logo.jpg" type="image/jpeg">
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="preconnect" href="https://www.youtube.com">
+  <link rel="preconnect" href="https://i.ytimg.com">
+  <link rel="preconnect" href="https://i.scdn.co">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body class="splash-open">
+  <svg class="svg-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.8 12 3l9 7.8"/><path d="M5.5 9.5V20h13V9.5"/><path d="M9.5 20v-5.5h5V20"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+    <symbol id="i-library" viewBox="0 0 24 24"><path d="M4 5.5v13"/><path d="M8.5 4.5v15"/><rect x="12.5" y="5.5" width="7.5" height="13" rx="1.2"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5 19 12 8 18.5Z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6.5" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none"/><rect x="13.5" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="M5.5 6.5 15 12l-9.5 5.5Z" fill="currentColor" stroke="none"/><path d="M18.5 5.5v13"/></symbol>
+    <symbol id="i-prev" viewBox="0 0 24 24"><path d="M18.5 6.5 9 12l9.5 5.5Z" fill="currentColor" stroke="none"/><path d="M5.5 5.5v13"/></symbol>
+    <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M3.5 7h3.2c4.6 0 6 10 10.5 10h3.3"/><path d="m17.5 14 3 3-3 3"/><path d="M3.5 17h3.2c1.7 0 3-1.4 4.2-3.2"/><path d="M13.2 8.8C14 7.8 15 7 16.5 7h3.8"/><path d="m17.5 4 3 3-3 3"/></symbol>
+    <symbol id="i-queue" viewBox="0 0 24 24"><path d="M4 6.5h11"/><path d="M4 11.5h8"/><path d="M4 16.5h8"/><path d="m15 14 5-3v8.5a2 2 0 0 1-2 2 2 2 0 0 1 0-4c.8 0 1.4.4 2 1"/></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m5 9 7 7 7-7"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M9.5 14.5 14.5 9.5"/><path d="M7.2 16.8 5.8 18.2a3.5 3.5 0 0 1-5-5l3.4-3.4a3.5 3.5 0 0 1 5 0"/><path d="m16.8 7.2 1.4-1.4a3.5 3.5 0 0 1 5 5l-3.4 3.4a3.5 3.5 0 0 1-5 0"/></symbol>
+    <symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V5l10-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4.5 19.5h15"/></symbol>
+    <symbol id="i-spotify" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M7.3 9.2c3.2-.9 6.5-.5 9.4 1"/><path d="M7.8 12.3c2.6-.7 5.3-.3 7.6.8"/><path d="M8.3 15.2c2-.5 4-.2 5.8.6"/></symbol>
+  </svg>
+
+  <div class="splash" id="splash" role="button" tabindex="0" aria-label="Tap to start VIKAS">
+    <div class="splash-content">
+      <div class="splash-mark">
+        <span class="splash-fallback" aria-hidden="true">V</span>
+        <img src="/static/logo.jpg" alt="VIKAS logo" onerror="this.style.display='none';this.dataset.failed='1'">
+      </div>
+      <p class="splash-name">VIKAS</p>
+      <p class="splash-hint">Tap to start</p>
+    </div>
+    <audio id="startup-audio" src="/static/startup.mp3" preload="auto"></audio>
+  </div>
+
+  <div class="app" id="app" inert aria-hidden="true">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <button class="brand" id="brand-home" type="button" aria-label="VIKAS home">
+          <span class="brand-mark">
+            <span aria-hidden="true">V</span>
+            <img src="/static/logo.jpg" alt="" onerror="this.style.display='none';this.dataset.failed='1'">
+          </span>
+          <span class="brand-name">VIKAS</span>
+        </button>
+        <div class="topbar-actions">
+          <button class="icon-btn install-btn" id="install-top" type="button" aria-label="Install VIKAS" title="Install VIKAS" hidden>
+            <svg><use href="#i-download"/></svg>
+          </button>
+          <button class="icon-btn" id="top-queue" type="button" aria-label="Open queue" title="Queue" hidden>
+            <svg><use href="#i-queue"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="app-main" id="app-main">
+      <section class="view" id="view-home" aria-labelledby="home-title">
+        <header class="page-head">
+          <p class="eyebrow">Playlist</p>
+          <h1 id="home-title">Play a playlist</h1>
+          <p class="lede">Paste a public Spotify link. VIKAS plays exactly what’s on it.</p>
+        </header>
+
+        <form class="loader-card" id="playlist-form" novalidate>
+          <label class="sr-only" for="playlist-url">Public Spotify playlist link</label>
+          <div class="input-row">
+            <span class="input-icon" aria-hidden="true"><svg><use href="#i-spotify"/></svg></span>
+            <input id="playlist-url" name="url" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste a Spotify playlist link">
+            <button class="input-clear" id="clear-playlist-url" type="button" aria-label="Clear link" hidden>
+              <svg><use href="#i-close"/></svg>
+            </button>
+            <button class="btn btn-primary" id="load-playlist-btn" type="submit">
+              <span class="btn-label">Load</span>
+              <span class="spinner" aria-hidden="true" hidden></span>
+            </button>
+          </div>
+          <p class="form-note">Public playlists only. Audio is matched and streamed through YouTube.</p>
+          <p class="form-error" id="playlist-error" role="alert" hidden></p>
+        </form>
+
+        <section class="panel playlist-panel" id="active-playlist" aria-labelledby="playlist-name" hidden>
+          <div class="playlist-head">
+            <div class="cover-frame playlist-cover-frame">
+              <span class="cover-fallback" aria-hidden="true">V</span>
+              <img class="playlist-cover" id="playlist-cover" alt="" onerror="this.style.display='none';this.dataset.failed='1'">
+            </div>
+            <div class="playlist-copy">
+              <p class="eyebrow">Now loaded</p>
+              <h2 id="playlist-name">Playlist</h2>
+              <p class="playlist-meta" id="playlist-meta">0 tracks</p>
+              <div class="playlist-actions">
+                <button class="btn btn-primary" id="playlist-play" type="button">
+                  <svg class="btn-icon"><use href="#i-play"/></svg>
+                  <span>Play</span>
+                </button>
+                <button class="btn btn-quiet" id="playlist-shuffle" type="button" aria-pressed="false">
+                  <svg class="btn-icon"><use href="#i-shuffle"/></svg>
+                  <span>Shuffle</span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <ol class="track-list" id="track-list" aria-label="Playlist tracks"></ol>
+        </section>
+
+        <section class="empty-state" id="home-empty">
+          <span class="empty-icon"><svg><use href="#i-music"/></svg></span>
+          <h2>No playlist loaded</h2>
+          <p>Paste a link above, or open something you saved earlier.</p>
+          <button class="btn btn-quiet" id="browse-saved" type="button">Browse saved playlists</button>
+        </section>
+      </section>
+
+      <section class="view" id="view-search" aria-labelledby="search-title" hidden>
+        <header class="page-head">
+          <p class="eyebrow">Search</p>
+          <h1 id="search-title">Find a track</h1>
+          <p class="lede">Search by song or artist. Related tracks keep playing after it ends.</p>
+        </header>
+        <form class="search-form" id="search-form" novalidate>
+          <span class="search-icon" aria-hidden="true"><svg><use href="#i-search"/></svg></span>
+          <label class="sr-only" for="search-input">Search songs</label>
+          <input id="search-input" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Song, artist, or both">
+          <button class="search-submit" id="search-submit" type="submit" aria-label="Search">
+            <svg><use href="#i-search"/></svg>
+          </button>
+        </form>
+        <p class="search-status" id="search-status" role="status" hidden></p>
+        <div class="result-list" id="search-results" aria-live="polite"></div>
+        <div class="empty-state search-empty" id="search-empty">
+          <span class="empty-icon"><svg><use href="#i-search"/></svg></span>
+          <h2>Search the catalog</h2>
+          <p>One search starts a continuous, related stream.</p>
+        </div>
+      </section>
+
+      <section class="view" id="view-library" aria-labelledby="library-title" hidden>
+        <header class="page-head">
+          <p class="eyebrow">Library</p>
+          <h1 id="library-title">Saved playlists</h1>
+          <p class="lede">Playlists you paste are saved on this device.</p>
+        </header>
+        <div class="library-toolbar">
+          <span id="library-count">0 playlists</span>
+          <button class="text-btn" id="clear-saved" type="button" hidden>Clear all</button>
+        </div>
+        <div class="saved-grid" id="saved-grid"></div>
+        <div class="empty-state" id="library-empty">
+          <span class="empty-icon"><svg><use href="#i-library"/></svg></span>
+          <h2>Nothing saved yet</h2>
+          <p>Load a playlist from Home and it will show up here.</p>
+          <button class="btn btn-quiet" id="library-go-home" type="button">Load a playlist</button>
+        </div>
+        <section class="about-card">
+          <div>
+            <h2>About VIKAS</h2>
+            <p>Playlists come from Spotify. Audio is streamed by YouTube. Nothing is hosted on this server.</p>
+          </div>
+          <button class="btn btn-quiet" id="install-app" type="button" hidden>Install app</button>
+        </section>
+      </section>
+    </main>
+
+    <nav class="tabbar" aria-label="Primary">
+      <div class="tabbar-inner">
+        <button class="tab is-active" type="button" data-view="home" aria-current="page">
+          <svg><use href="#i-home"/></svg>
+          <span>Home</span>
+        </button>
+        <button class="tab" type="button" data-view="search">
+          <svg><use href="#i-search"/></svg>
+          <span>Search</span>
+        </button>
+        <button class="tab" type="button" data-view="library">
+          <svg><use href="#i-library"/></svg>
+          <span>Library</span>
+        </button>
+      </div>
+    </nav>
+
+    <div class="mini-player" id="mini-player" aria-label="Player" hidden>
+      <div class="mini-seek-wrap">
+        <input class="seek mini-seek" id="mini-seek" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek">
+      </div>
+      <div class="mini-main">
+        <button class="mini-info" id="open-now-playing" type="button" aria-label="Open now playing">
+          <span class="mini-art cover-frame">
+            <span class="cover-fallback" aria-hidden="true">V</span>
+            <img id="mini-art" alt="" onerror="this.style.display='none';this.dataset.failed='1'">
+          </span>
+          <span class="mini-text">
+            <span class="mini-title" id="mini-title">Nothing playing</span>
+            <span class="mini-artist" id="mini-artist">VIKAS</span>
+          </span>
+        </button>
+        <div class="mini-controls">
+          <button class="icon-btn compact" id="mini-prev" type="button" aria-label="Previous track">
+            <svg><use href="#i-prev"/></svg>
+          </button>
+          <button class="play-button mini-play" id="mini-play" type="button" aria-label="Play">
+            <svg class="icon-play"><use href="#i-play"/></svg>
+            <svg class="icon-pause"><use href="#i-pause"/></svg>
+          </button>
+          <button class="icon-btn compact" id="mini-next" type="button" aria-label="Next track">
+            <svg><use href="#i-next"/></svg>
+          </button>
+          <button class="icon-btn compact mini-queue" id="mini-queue" type="button" aria-label="Open queue">
+            <svg><use href="#i-queue"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast-region" id="toast-region" role="status" aria-live="polite"></div>
+  </div>
+
+  <div class="sheet-layer" id="now-layer" hidden>
+    <div class="sheet-backdrop" data-close="now"></div>
+    <section class="sheet now-sheet" role="dialog" aria-modal="true" aria-labelledby="now-title">
+      <div class="sheet-grab" aria-hidden="true"></div>
+      <header class="sheet-top">
+        <button class="icon-btn" type="button" data-close="now" aria-label="Close now playing">
+          <svg><use href="#i-chevron-down"/></svg>
+        </button>
+        <span class="sheet-label">Now playing</span>
+        <span class="sheet-spacer"></span>
+      </header>
+      <div class="now-body">
+        <div class="now-art-wrap cover-frame">
+          <span class="cover-fallback now-fallback" aria-hidden="true">V</span>
+          <img class="now-art" id="now-art" alt="" onerror="this.style.display='none';this.dataset.failed='1'">
+        </div>
+        <div class="now-meta">
+          <div class="now-copy">
+            <h2 id="now-title">Nothing playing</h2>
+            <p id="now-artist">Choose a track to begin</p>
+          </div>
+          <p class="now-source" id="now-source"></p>
+        </div>
+        <div class="seek-block">
+          <input class="seek now-seek" id="now-seek" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek">
+          <div class="time-row">
+            <span id="now-current">0:00</span>
+            <span id="now-duration">0:00</span>
+          </div>
+        </div>
+        <div class="now-controls">
+          <button class="icon-btn now-shuffle" id="now-shuffle" type="button" aria-label="Shuffle" aria-pressed="false">
+            <svg><use href="#i-shuffle"/></svg>
+          </button>
+          <button class="icon-btn now-prev" id="now-prev" type="button" aria-label="Previous track">
+            <svg><use href="#i-prev"/></svg>
+          </button>
+          <button class="play-button now-play" id="now-play" type="button" aria-label="Play">
+            <svg class="icon-play"><use href="#i-play"/></svg>
+            <svg class="icon-pause"><use href="#i-pause"/></svg>
+          </button>
+          <button class="icon-btn now-next" id="now-next" type="button" aria-label="Next track">
+            <svg><use href="#i-next"/></svg>
+          </button>
+          <button class="icon-btn" id="now-queue" type="button" aria-label="Open queue">
+            <svg><use href="#i-queue"/></svg>
+          </button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="sheet-layer" id="queue-layer" hidden>
+    <div class="sheet-backdrop" data-close="queue"></div>
+    <section class="sheet queue-sheet" role="dialog" aria-modal="true" aria-labelledby="queue-title">
+      <div class="sheet-grab" aria-hidden="true"></div>
+      <header class="sheet-top">
+        <button class="icon-btn" type="button" data-close="queue" aria-label="Close queue">
+          <svg><use href="#i-chevron-down"/></svg>
+        </button>
+        <span class="sheet-label" id="queue-title">Queue</span>
+        <span class="sheet-spacer"></span>
+      </header>
+      <div class="queue-body">
+        <div class="queue-now" id="queue-now" hidden></div>
+        <div class="queue-heading">
+          <span>Up next</span>
+          <span id="queue-count"></span>
+        </div>
+        <ol class="track-list queue-list" id="queue-list"></ol>
+        <div class="empty-state queue-empty" id="queue-empty">
+          <p>Nothing queued.</p>
+        </div>
+        <p class="queue-note" id="queue-note" hidden>Related tracks are added automatically as you listen.</p>
+      </div>
+    </section>
+  </div>
+
+  <div class="yt-host" aria-hidden="true"><div id="yt-player"></div></div>
+
+  <noscript>
+    <div class="noscript">VIKAS needs JavaScript for playback.</div>
+  </noscript>
+  <script src="/static/js/app.js" defer></script>
+</body>
+</html>
