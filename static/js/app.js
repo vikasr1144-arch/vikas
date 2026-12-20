@@ -12,12 +12,19 @@
   const MAX_SAVED = 30;
   const MAX_TRACK_CANDIDATES = 8;
   const MAX_LOADED_MATCHES = 12;
+  const PREFETCH_AHEAD = 3;
+  const MAX_SEARCH_CACHE = 120;
   // Bump when YouTube matching rules change so older cached matches are
   // resolved again with the stricter matcher.
   const TRACK_MATCH_VERSION = 2;
   // YouTube error 101/150 means the uploader blocked embedded playback.
   const FAILOVER_ERROR_CODES = new Set([101, 150]);
   const ERROR_BURST_MS = 100;
+
+  // In-memory ranked YouTube candidates, keyed by title|artist|duration.
+  const searchCache = new Map();
+  const searchCacheInflight = new Map();
+  let screenWakeLock = null;
 
   const state = {
     view: "home",
@@ -68,6 +75,7 @@
     persistTimer: null,
     mediaSessionReady: false,
     mediaSessionKey: null,
+    aodActive: false,
     relatedRequestId: 0,
     started: false,
     initialized: false,
@@ -145,6 +153,19 @@
     queueEmpty: $("#queue-empty"),
     queueNote: $("#queue-note"),
     toastRegion: $("#toast-region"),
+    aodToggle: $("#aod-toggle"),
+    nowAod: $("#now-aod"),
+    aodOverlay: $("#aod-overlay"),
+    aodExit: $("#aod-exit"),
+    aodArt: $("#aod-art"),
+    aodTitle: $("#aod-title"),
+    aodArtist: $("#aod-artist"),
+    aodProgressFill: $("#aod-progress-fill"),
+    aodCurrent: $("#aod-current"),
+    aodRemaining: $("#aod-remaining"),
+    aodPrev: $("#aod-prev"),
+    aodPlay: $("#aod-play"),
+    aodNext: $("#aod-next"),
   };
 
   const playIcons = [
@@ -699,6 +720,7 @@
     updateTimeUI();
     updateShuffleUI();
     updateMediaSessionMetadata();
+    renderAod();
   }
 
   function updateTimeUI() {
@@ -714,6 +736,7 @@
     }
     els.nowCurrent.textContent = formatTime(current);
     els.nowDuration.textContent = formatTime(duration);
+    updateAodTimeUI();
   }
 
   function updateShuffleUI() {
@@ -1336,6 +1359,8 @@
       updateTrackRows();
       startTicker();
       updateMediaSessionState("playing");
+      syncMediaSessionHandlers();
+      updateMediaPosition();
       prefetchNext();
       ensureCurrentArtwork();
       if (state.mode === "search") maybeQueueRelated();
@@ -1470,13 +1495,30 @@
     return startVideoLoad(nextId);
   }
 
-  function resolveVideoId(track) {
-    if (!track) return Promise.reject(new Error("No track selected."));
-    if (track.videoId) {
-      track.videoIds = trackCandidates(track);
-      return Promise.resolve(track.videoId);
+  function searchCacheKey(track) {
+    return [
+      String(track?.title || "").trim(),
+      String(track?.artist || "").trim(),
+      trackDurationSeconds(track),
+    ].join("|");
+  }
+
+  function rememberSearchCache(key, entry) {
+    searchCache.set(key, entry);
+    while (searchCache.size > MAX_SEARCH_CACHE) {
+      const oldest = searchCache.keys().next().value;
+      if (oldest === undefined || oldest === key) break;
+      searchCache.delete(oldest);
     }
-    if (state.resolvePromises.has(track.key)) return state.resolvePromises.get(track.key);
+  }
+
+  // Resolve the ranked YouTube candidates once per song and keep them in
+  // memory so upcoming skips can reuse them without another /search request.
+  function fetchTrackCandidates(track) {
+    const cacheKey = searchCacheKey(track);
+    const cached = searchCache.get(cacheKey);
+    if (cached) return Promise.resolve(cached);
+    if (searchCacheInflight.has(cacheKey)) return searchCacheInflight.get(cacheKey);
     const query = [track.title, track.artist].filter(Boolean).join(" ");
     const seconds = trackDurationSeconds(track);
     const params = new URLSearchParams({
@@ -1512,9 +1554,33 @@
       add(data.videoId);
       add(data.bestVideoId);
       if (!candidates.length) throw new Error("No exact match was found for this song.");
+      const entry = {
+        candidates: candidates.slice(0, MAX_TRACK_CANDIDATES),
+        metaById,
+        fallback: Array.isArray(data.results) ? data.results[0] : null,
+        fetchedAt: Date.now(),
+      };
+      rememberSearchCache(cacheKey, entry);
+      return entry;
+    }).finally(() => {
+      searchCacheInflight.delete(cacheKey);
+    });
+    searchCacheInflight.set(cacheKey, promise);
+    return promise;
+  }
+
+  function resolveVideoId(track) {
+    if (!track) return Promise.reject(new Error("No track selected."));
+    if (track.videoId) {
+      track.videoIds = trackCandidates(track);
+      return Promise.resolve(track.videoId);
+    }
+    if (state.resolvePromises.has(track.key)) return state.resolvePromises.get(track.key);
+    const seconds = trackDurationSeconds(track);
+    const promise = fetchTrackCandidates(track).then(({ candidates, metaById, fallback }) => {
       track.videoIds = candidates.slice(0, MAX_TRACK_CANDIDATES);
       track.videoId = track.videoIds[0];
-      const matched = metaById.get(track.videoId) || data.results?.[0] || {};
+      const matched = metaById.get(track.videoId) || fallback || {};
       if (matched.videoId) state.videoMeta.set(matched.videoId, matched);
       const matchedSeconds = Number(matched.duration) || seconds;
       const durationLabel = matched.durationText || formatTime(matchedSeconds);
@@ -1530,24 +1596,28 @@
     return promise;
   }
 
+  // Silently resolve the next few queue tracks (normal or shuffled) so
+  // skipping reuses in-memory candidates instead of waiting on /search.
   function prefetchNext() {
-    const next = state.queue[state.index + 1];
-    if (!next) {
+    const upcoming = state.queue.slice(state.index + 1, state.index + 1 + PREFETCH_AHEAD);
+    if (!upcoming.length) {
       if (state.mode === "search") maybeQueueRelated();
       return;
     }
-    if (!next.videoId) {
-      resolveVideoId(next).catch(() => {
-        // A failed prefetch is retried when the track actually starts.
-      });
-    }
-    if (next.spotifyId && !next.artwork) queueArtwork(next.spotifyId);
-    const preview = next.artwork || (state.mode === "combined"
-      ? state.combinedCovers.get(next.key)
-      : state.activePlaylist?.cover);
-    if (preview) {
-      const image = new Image();
-      image.src = preview;
+    for (const next of upcoming) {
+      if (!next.videoId) {
+        resolveVideoId(next).catch(() => {
+          // A failed prefetch is retried when the track actually starts.
+        });
+      }
+      if (next.spotifyId && !next.artwork) queueArtwork(next.spotifyId);
+      const preview = next.artwork || (state.mode === "combined"
+        ? state.combinedCovers.get(next.key)
+        : state.activePlaylist?.cover);
+      if (preview) {
+        const image = new Image();
+        image.src = preview;
+      }
     }
   }
 
@@ -1662,6 +1732,9 @@
     renderQueue();
     updateTrackRows();
     ensureCurrentArtwork();
+    // Re-register Media Session handlers on every track start so lock-screen
+    // and Bluetooth controls always target the current queue entry.
+    syncMediaSessionHandlers();
     try {
       const [videoId] = await Promise.all([resolveVideoId(track), ensurePlayer()]);
       if (requestId !== state.currentRequest) return;
@@ -1737,11 +1810,17 @@
     if (!state.currentTrack) return;
     let time = 0;
     try { time = state.player?.getCurrentTime?.() || 0; } catch { /* no-op */ }
-    if (time > 3.5 || state.index <= 0) {
+    // Bluetooth / lock-screen previous is smart: after 3 seconds restart the
+    // current song, otherwise step back to the previous queue track.
+    if (time > 3 || state.index <= 0) {
+      state.currentTime = 0;
       try {
         state.player.seekTo(0, true);
         state.player.playVideo();
       } catch { /* no-op */ }
+      updateTimeUI();
+      updateMediaPosition();
+      updateMediaSessionState("playing");
       return;
     }
     playQueueIndex(state.index - 1);
@@ -1890,6 +1969,7 @@
     updateShuffleUI();
     renderQueue();
     updateTrackRows();
+    if (state.currentTrack) prefetchNext();
   }
 
   function playPlaylistTrack(key) {
@@ -1958,23 +2038,27 @@
 
   function updateMediaPosition() {
     if (!("mediaSession" in navigator) || !navigator.mediaSession.setPositionState) return;
-    if (!state.duration || state.duration <= 0) return;
+    if (!state.currentTrack) return;
+    const duration = Number(state.duration) || 0;
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    const position = Math.min(Math.max(0, Number(state.currentTime) || 0), duration);
     try {
       navigator.mediaSession.setPositionState({
-        duration: state.duration,
+        duration,
         playbackRate: 1,
-        position: Math.min(Math.max(0, state.currentTime), state.duration),
+        position,
       });
     } catch {
       // Some browsers reject position updates while idle.
     }
   }
 
-  function setupMediaSession() {
+  function syncMediaSessionHandlers() {
     if (!("mediaSession" in navigator)) return;
     state.mediaSessionReady = true;
     const handlers = {
-      // Lock-screen / headset controls drive the YouTube player directly.
+      // Lock-screen / headset / Bluetooth controls drive the YouTube player
+      // directly. Re-registering on every track start keeps iOS responsive.
       play: () => {
         if (!state.currentTrack) {
           togglePlayback();
@@ -1995,23 +2079,34 @@
           state.buffering = true;
           renderPlayer();
           state.player.playVideo();
+          updateMediaSessionState("playing");
         } catch {
           togglePlayback();
         }
       },
       pause: () => {
         if (!state.player || !state.ytReady) return;
-        try { state.player.pauseVideo(); } catch { /* no-op */ }
+        try {
+          state.player.pauseVideo();
+          updateMediaSessionState("paused");
+        } catch { /* no-op */ }
       },
       previoustrack: previousTrack,
       nexttrack: nextTrack,
-      seekbackward: (details) => seekTo(Math.max(0, (state.currentTime || 0) - (details.seekOffset || 10))),
-      seekforward: (details) => seekTo((state.currentTime || 0) + (details.seekOffset || 10)),
-      seekto: (details) => seekTo(details.seekTime || 0),
+      seekbackward: (details = {}) => seekTo(Math.max(0, (state.currentTime || 0) - (details.seekOffset || 10))),
+      seekforward: (details = {}) => seekTo((state.currentTime || 0) + (details.seekOffset || 10)),
+      seekto: (details = {}) => {
+        if (!details || !Number.isFinite(details.seekTime)) return;
+        seekTo(details.seekTime);
+      },
     };
     Object.entries(handlers).forEach(([action, handler]) => {
       try { navigator.mediaSession.setActionHandler(action, handler); } catch { /* unsupported */ }
     });
+  }
+
+  function setupMediaSession() {
+    syncMediaSessionHandlers();
   }
 
   function bindSeek(seek) {
@@ -2036,6 +2131,102 @@
     if (!state.currentTrack) return;
     renderPlayer();
     openSheet(els.nowLayer);
+  }
+
+  function updateAodTimeUI() {
+    if (!els.aodProgressFill) return;
+    const duration = Math.max(0, state.duration || 0);
+    const current = duration > 0
+      ? Math.min(Math.max(0, state.currentTime || 0), duration)
+      : Math.max(0, state.currentTime || 0);
+    const pct = duration > 0 ? (current / duration) * 100 : 0;
+    els.aodProgressFill.style.width = `${pct}%`;
+    els.aodCurrent.textContent = formatTime(current);
+    els.aodRemaining.textContent = duration > 0 ? `-${formatTime(duration - current)}` : "-0:00";
+  }
+
+  function renderAod() {
+    if (!els.aodOverlay) return;
+    const track = state.currentTrack;
+    if (track) {
+      els.aodTitle.textContent = track.title;
+      els.aodArtist.textContent = track.artist;
+      setImage(els.aodArt, currentCover());
+    } else {
+      els.aodTitle.textContent = "Nothing playing";
+      els.aodArtist.textContent = "VIKAS";
+    }
+    const playing = state.playing && !state.buffering;
+    els.aodPlay.classList.toggle("is-playing", playing);
+    els.aodPlay.classList.toggle("is-loading", state.buffering);
+    els.aodPlay.setAttribute("aria-label", playing ? "Pause" : "Play");
+    updateAodTimeUI();
+  }
+
+  async function requestWakeLock() {
+    if (!state.aodActive || screenWakeLock || !("wakeLock" in navigator)) return;
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      if (!state.aodActive) {
+        try { await lock.release(); } catch { /* no-op */ }
+        return;
+      }
+      screenWakeLock = lock;
+      lock.addEventListener("release", () => {
+        if (screenWakeLock === lock) screenWakeLock = null;
+      });
+    } catch {
+      // iOS and some browsers do not support the Screen Wake Lock API.
+      screenWakeLock = null;
+    }
+  }
+
+  async function releaseWakeLock() {
+    const lock = screenWakeLock;
+    screenWakeLock = null;
+    if (!lock) return;
+    try { await lock.release(); } catch { /* no-op */ }
+  }
+
+  async function enterAodMode() {
+    if (!state.currentTrack) {
+      toast("Play a song first.");
+      return;
+    }
+    if (state.aodActive) return;
+    closeAllSheets();
+    state.aodActive = true;
+    document.body.classList.add("aod-open");
+    // Keep every background control out of reach while the phone is pocketed.
+    els.app.inert = true;
+    els.app.setAttribute("aria-hidden", "true");
+    els.aodToggle?.setAttribute("aria-pressed", "true");
+    els.aodOverlay.hidden = false;
+    renderAod();
+    window.requestAnimationFrame(() => {
+      els.aodOverlay.classList.add("is-open");
+      try { els.aodExit.focus({ preventScroll: true }); } catch { /* no-op */ }
+    });
+    await requestWakeLock();
+  }
+
+  function exitAodMode() {
+    if (!state.aodActive) return;
+    state.aodActive = false;
+    els.aodOverlay.classList.remove("is-open");
+    els.aodToggle?.setAttribute("aria-pressed", "false");
+    document.body.classList.remove("aod-open");
+    els.app.inert = false;
+    els.app.setAttribute("aria-hidden", "false");
+    window.setTimeout(() => {
+      if (!state.aodActive) els.aodOverlay.hidden = true;
+    }, 180);
+    releaseWakeLock();
+  }
+
+  function toggleAodMode() {
+    if (state.aodActive) exitAodMode();
+    else enterAodMode();
   }
 
   function openQueue() {
@@ -2221,6 +2412,15 @@
     els.nowPrev.addEventListener("click", previousTrack);
     els.miniNext.addEventListener("click", nextTrack);
     els.nowNext.addEventListener("click", nextTrack);
+    els.aodToggle?.addEventListener("click", toggleAodMode);
+    els.nowAod?.addEventListener("click", toggleAodMode);
+    els.aodExit?.addEventListener("click", exitAodMode);
+    els.aodPrev?.addEventListener("click", previousTrack);
+    els.aodPlay?.addEventListener("click", togglePlayback);
+    els.aodNext?.addEventListener("click", nextTrack);
+    document.addEventListener("visibilitychange", () => {
+      if (state.aodActive && document.visibilityState === "visible") requestWakeLock();
+    });
     els.openNowPlaying.addEventListener("click", openNowPlaying);
     els.miniQueue.addEventListener("click", openQueue);
     els.nowQueue.addEventListener("click", () => {
@@ -2238,6 +2438,8 @@
       closeSheet(close.dataset.close === "queue" ? els.queueLayer : els.nowLayer);
     });
     document.addEventListener("keydown", (event) => {
+      // Blackout mode is pocket-safe: only its dedicated Exit button leaves.
+      if (state.aodActive) return;
       if (event.key === "Escape") {
         closeAllSheets();
         return;
@@ -2297,7 +2499,7 @@
 
   function registerServiceWorker() {
     if (!("serviceWorker" in navigator) || window.location.protocol === "file:") return;
-    navigator.serviceWorker.register("/sw.js?v=2").catch(() => {
+    navigator.serviceWorker.register("/sw.js?v=4").catch(() => {
       // The app remains fully usable without offline caching.
     });
   }

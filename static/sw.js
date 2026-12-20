@@ -1,8 +1,8 @@
 /* VIKAS service worker: app shell only. Audio and API calls always use the network. */
-const CACHE_NAME = "vikas-shell-v4";
+const CACHE_NAME = "vikas-shell-v6";
 // Keep these query strings in sync with templates/index.html so the offline
 // shell pre-caches the exact versioned URLs the page requests.
-const ASSET_VERSION = "2";
+const ASSET_VERSION = "4";
 const SHELL = [
   "/",
   `/static/css/app.css?v=${ASSET_VERSION}`,
