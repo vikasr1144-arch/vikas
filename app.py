@@ -22,10 +22,17 @@ from flask import Flask, jsonify, render_template, request, send_from_directory
 
 APP_NAME = "VIKAS"
 APP_VERSION = "1.0.0"
-MAX_TRACKS = 250
+# Safety cap for very large Spotify playlists (the Web API paginates 100 at a time).
+MAX_TRACKS = 1000
+# The public embed page only exposes the first 100 tracks.
+EMBED_MAX_TRACKS = 100
 PLAYLIST_TTL = 15 * 60
 SEARCH_TTL = 30 * 60
 ART_TTL = 24 * 60 * 60
+RESOLVE_CANDIDATES = 8
+RESOLVE_POOL_SIZE = 40
+# A YouTube upload must be within this many seconds of the Spotify track length.
+MATCH_DURATION_TOLERANCE = 15
 SPOTIFY_ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
 SPOTIFY_ID_IN_TEXT_RE = re.compile(r"(?:playlist[/:])([A-Za-z0-9]{22})")
 YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -40,6 +47,36 @@ SESSION_HEADERS = {
 
 app = Flask(__name__, static_folder="static", template_folder="templates")
 app.config["JSON_SORT_KEYS"] = False
+
+
+def _load_dotenv() -> None:
+    """Load KEY=VALUE pairs from a local .env file when present.
+
+    Real environment variables (Vercel project settings, shell exports) always
+    take precedence, and a missing/unreadable .env file is ignored.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+_load_dotenv()
 
 _thread_local = threading.local()
 _cache_lock = threading.Lock()
@@ -240,19 +277,21 @@ def _fetch_spotify_api(playlist_id: str) -> dict[str, Any] | None:
         return None
 
     tracks: list[dict[str, Any]] = []
-    offset = 0
-    while len(tracks) < MAX_TRACKS and offset < 1000:
+    tracks_url = f"https://api.spotify.com/v1/playlists/{playlist_id}/tracks"
+    params: dict[str, Any] | None = {
+        "limit": 100,
+        "offset": 0,
+        "fields": (
+            "items(track(id,name,artists(name),album(name,images),"
+            "duration_ms,explicit)),next,total"
+        ),
+    }
+    deadline = time.monotonic() + 45
+    while tracks_url and len(tracks) < MAX_TRACKS and time.monotonic() < deadline:
         try:
             page_response = requests.get(
-                f"https://api.spotify.com/v1/playlists/{playlist_id}/tracks",
-                params={
-                    "limit": 100,
-                    "offset": offset,
-                    "fields": (
-                        "items(track(id,name,artists(name),album(name,images),"
-                        "duration_ms,explicit)),next"
-                    ),
-                },
+                tracks_url,
+                params=params,
                 headers=headers,
                 timeout=10,
             )
@@ -267,9 +306,12 @@ def _fetch_spotify_api(playlist_id: str) -> dict[str, Any] | None:
                 tracks.append(track)
             if len(tracks) >= MAX_TRACKS:
                 break
-        if not page.get("next") or not items:
+        # Follow the `next` link until Spotify reports no more pages.
+        next_url = page.get("next")
+        if not next_url or not items:
             break
-        offset += len(items)
+        tracks_url = str(next_url)
+        params = None
 
     if not tracks:
         return None
@@ -413,7 +455,7 @@ def _fetch_spotify_embed(playlist_id: str) -> dict[str, Any] | None:
             "explicit": bool(item.get("isExplicit")),
             "source": "spotify",
         })
-        if len(tracks) >= MAX_TRACKS:
+        if len(tracks) >= EMBED_MAX_TRACKS:
             break
     if not tracks:
         raise PlaylistError("This playlist has no playable tracks.", 422)
@@ -477,7 +519,94 @@ def _parse_iso_duration(value: str) -> int:
     return hours * 3600 + minutes * 60 + seconds
 
 
-def _score_result(result: dict[str, Any], query: str, for_related: bool = False) -> float:
+def _is_official_music_video(result: dict[str, Any]) -> bool:
+    """Official music videos (mostly VEVO) are the uploads most likely to
+    refuse embedded playback with YouTube error 150."""
+    title = (result.get("title") or "").lower()
+    channel = (result.get("channel") or "").lower()
+    if "vevo" in channel or "vevo" in title:
+        return True
+    if any(marker in title for marker in (
+        "official music video", "official video", "official mv", "music video",
+    )):
+        return True
+    return "official" in channel and "topic" not in channel
+
+
+# Words that mark a YouTube upload as a derivative or alternate version of a
+# song. They are rejected/sharply penalised unless the exact same word appears
+# in the original Spotify track title (e.g. a song actually called "Live
+# Forever", or "Acoustic Heart").
+_BANNED_TITLE_WORDS = (
+    "remix", "slowed", "reverb", "lofi", "lo-fi", "mashup", "cover",
+    "karaoke", "instrumental", "8d", "nightcore", "sped up", "speed up",
+    "dj", "extended", "live", "acoustic", "status", "ringtone", "shorts",
+    "jukebox", "reaction", "edit", "reprise", "unplugged", "bass boosted",
+)
+# Extra non-song uploads (compilations, loops, etc.) rejected during matching.
+_NON_SONG_TITLE_WORDS = (
+    "playlist", "compilation", "greatest hits", "best songs", "top songs",
+    "full album", "1 hour", "one hour", "10 hours", "medley", "tutorial",
+    "live at", "concert", "loop", "mix",
+)
+# Official-label markers that should float genuine uploads to the top.
+_OFFICIAL_TITLE_MARKERS = (
+    "official music video", "official video", "official mv", "music video",
+)
+
+
+def _contains_phrase(text: str, phrase: str) -> bool:
+    if not text or not phrase:
+        return False
+    pattern = r"\b" + r"\s+".join(re.escape(part) for part in phrase.split()) + r"\b"
+    return re.search(pattern, text, re.I) is not None
+
+
+def _title_has_banned_word(video_title: str, allow_text: str = "") -> bool:
+    for word in (*_BANNED_TITLE_WORDS, *_NON_SONG_TITLE_WORDS):
+        if not _contains_phrase(video_title, word):
+            continue
+        if allow_text and _contains_phrase(allow_text, word):
+            continue
+        return True
+    return False
+
+
+def _strict_filter_results(
+    results: list[dict[str, Any]],
+    target_duration: int = 0,
+    allow_text: str = "",
+) -> list[dict[str, Any]]:
+    """Keep only uploads that look like the exact requested studio song."""
+    filtered: list[dict[str, Any]] = []
+    for result in results:
+        title = result.get("title") or ""
+        if _title_has_banned_word(title, allow_text):
+            continue
+        duration = int(result.get("duration") or 0)
+        if duration > 1200:
+            continue
+        if target_duration > 0:
+            # Unknown or off-length uploads are rejected when we know the
+            # Spotify track duration.
+            if duration <= 0 or abs(duration - target_duration) > MATCH_DURATION_TOLERANCE:
+                continue
+        filtered.append(result)
+    return filtered
+
+
+def _normalise_score_text(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
+
+
+def _score_result(
+    result: dict[str, Any],
+    query: str,
+    for_related: bool = False,
+    target_duration: int = 0,
+    source_title: str = "",
+    source_artist: str = "",
+) -> float:
     title = (result.get("title") or "").lower()
     channel = (result.get("channel") or "").lower()
     query_tokens = _tokens(query)
@@ -486,22 +615,70 @@ def _score_result(result: dict[str, Any], query: str, for_related: bool = False)
     score = 0.0
     for token in query_tokens:
         if token in title_tokens:
-            score += 4.0
+            score += 3.2
         elif token in title:
-            score += 2.0
+            score += 1.6
         if token in channel_tokens or token in channel:
-            score += 1.5
-    score += 5.0 if "official audio" in title else 0.0
-    score += 3.0 if "official video" in title else 0.0
-    score += 2.5 if "topic" in channel else 0.0
-    score += 1.0 if "lyrics" in title else 0.0
-    for penalty in (
-        "cover", "reaction", "karaoke", "instrumental", "tutorial",
-        "slowed", "sped up", "nightcore", "8d", "bass boosted",
-        "live at", "concert",
-    ):
-        if penalty in title:
-            score -= 7.0
+            score += 1.0
+
+    original_title = _normalise_score_text(source_title)
+    original_artist = _normalise_score_text(source_artist)
+    title_norm = _normalise_score_text(title)
+    channel_norm = _normalise_score_text(channel)
+
+    # Exact (and near-exact) title match with the original Spotify track.
+    if original_title:
+        if title_norm == original_title:
+            score += 10.0
+        elif _contains_phrase(title, original_title):
+            score += 4.5
+
+    # Strongly prefer uploads that name the original artist in the title or
+    # come from the artist's own / official channel.
+    if original_artist:
+        if original_artist in title_norm or original_artist in channel_norm:
+            score += 6.5
+        else:
+            artist_tokens = _tokens(original_artist)
+            if artist_tokens:
+                matched = sum(
+                    1 for token in artist_tokens
+                    if token in title_tokens or token in channel_tokens
+                )
+                score += 2.5 * (matched / len(artist_tokens))
+        if "official" in channel and "topic" not in channel:
+            score += 3.0
+
+    # Official-label boosts: Topic / Official Audio are the most reliably
+    # embeddable, followed by VEVO / Official Music Video and lyric uploads.
+    if "topic" in channel:
+        score += 8.5
+    if "official audio" in title or "official audio" in channel:
+        score += 8.0
+    elif re.search(r"\b(audio|visualizer)\b", title):
+        score += 3.5
+    if re.search(r"\blyric", title):
+        score += 4.5
+    if "vevo" in channel or "vevo" in title:
+        score += 6.0
+    if _is_official_music_video(result):
+        score += 5.0
+
+    duration = int(result.get("duration") or 0)
+    if target_duration > 0 and duration > 0:
+        diff = abs(duration - target_duration)
+        # Prefer uploads only a few seconds away from the Spotify track.
+        score += max(0.0, 12.0 - diff * 0.85)
+
+    # Remixes / covers / live versions / etc. are only acceptable when the
+    # exact word is part of the original Spotify title.
+    allow_text = source_title or ("" if for_related else query)
+    for penalty in _BANNED_TITLE_WORDS:
+        if not _contains_phrase(title, penalty):
+            continue
+        if allow_text and _contains_phrase(allow_text, penalty):
+            continue
+        score -= 14.0
     # Push hour-long compilations below real songs, unless the listener
     # explicitly asked for a playlist or mix. Related-track lookups always
     # prefer individual songs.
@@ -516,7 +693,6 @@ def _score_result(result: dict[str, Any], query: str, for_related: bool = False)
     ):
         if penalty in title and (for_related or penalty not in lowered_query):
             score -= 8.0
-    duration = int(result.get("duration") or 0)
     if 60 <= duration <= 900:
         score += 1.0
     elif duration > 1200:
@@ -693,8 +869,21 @@ def _youtube_api_search(query: str, limit: int) -> list[dict[str, Any]]:
         return []
 
 
-def _search_youtube(query: str, limit: int, resolve: bool = False, for_related: bool = False) -> list[dict[str, Any]]:
-    cache_key = f"{query.lower().strip()}|{limit}|{int(resolve)}|{int(for_related)}"
+def _search_youtube(
+    query: str,
+    limit: int,
+    resolve: bool = False,
+    for_related: bool = False,
+    target_duration: int = 0,
+    allow_text: str = "",
+    source_title: str = "",
+    source_artist: str = "",
+) -> list[dict[str, Any]]:
+    cache_key = (
+        f"{query.lower().strip()}|{limit}|{int(resolve)}|{int(for_related)}|"
+        f"{target_duration}|{allow_text.lower().strip()}|"
+        f"{source_title.lower().strip()}|{source_artist.lower().strip()}"
+    )
     cached = search_cache.get(cache_key)
     if cached is not None:
         return list(cached)
@@ -709,8 +898,22 @@ def _search_youtube(query: str, limit: int, resolve: bool = False, for_related: 
                 if attempt == 0:
                     time.sleep(0.25)
     if resolve:
-        results = [result for result in results if int(result.get("duration") or 0) >= 45]
-    results.sort(key=lambda result: _score_result(result, query, for_related=for_related), reverse=True)
+        if target_duration <= 0:
+            results = [result for result in results if int(result.get("duration") or 0) >= 45]
+        # Strict exact-song filter: reject remixes/covers/live/etc. and any
+        # upload whose length is not within +/-15s of the Spotify track.
+        results = _strict_filter_results(results, target_duration, allow_text)
+    results.sort(
+        key=lambda result: _score_result(
+            result,
+            query,
+            for_related=for_related,
+            target_duration=target_duration,
+            source_title=source_title,
+            source_artist=source_artist,
+        ),
+        reverse=True,
+    )
     results = results[:limit]
     # Don't pin upstream hiccups for the full TTL; a short pause still prevents hammering.
     search_cache.set(cache_key, results, SEARCH_TTL if results else 20)
@@ -774,19 +977,76 @@ def search():
     except (TypeError, ValueError):
         limit = 10
     resolve = request.args.get("resolve", "").lower() in {"1", "true", "yes"}
+    try:
+        target_duration = max(0, int(float(request.args.get("duration", 0) or 0)))
+    except (TypeError, ValueError):
+        target_duration = 0
+    source_title = _safe_query(request.args.get("title"), 160)
+    artist = _safe_query(request.args.get("artist"), 120)
+    # Derivative-version words (remix, live, cover, ...) are only acceptable
+    # when the exact word is present in the original Spotify track's title.
+    allow_text = source_title or query
     search_query = query
     if resolve and not re.search(r"\b(audio|video|lyrics|official)\b", query, re.I):
         search_query = f"{query} audio"
-    results = _search_youtube(search_query, max(limit, 6) if resolve else limit, resolve=resolve)
+    if resolve:
+        # Keep a deeper pool than the number of fallbacks we return so a song
+        # still has alternatives if the first upload refuses embedding.
+        pool_limit = max(limit, RESOLVE_POOL_SIZE)
+        ranked = _search_youtube(
+            search_query,
+            pool_limit,
+            resolve=True,
+            target_duration=target_duration,
+            allow_text=allow_text,
+            source_title=source_title or query,
+            source_artist=artist,
+        )
+        if not ranked and search_query != query:
+            # The "audio" hint sometimes hides the only exact-length uploads.
+            ranked = _search_youtube(
+                query,
+                pool_limit,
+                resolve=True,
+                target_duration=target_duration,
+                allow_text=allow_text,
+                source_title=source_title or query,
+                source_artist=artist,
+            )
+        if not ranked:
+            if target_duration > 0:
+                return _json_error("No matching upload with the same length was found for this song.", 404)
+            return _json_error("No matching videos were found. Try a different search.", 404)
+        top = ranked[:RESOLVE_CANDIDATES]
+        candidates = [result["videoId"] for result in top]
+        results = [{**result, "videoIds": list(candidates)} for result in top]
+        return jsonify({
+            "ok": True,
+            "query": search_query,
+            "videoId": candidates[0],
+            "bestVideoId": candidates[0],
+            "videoIds": candidates,
+            "results": results,
+        })
+    results = _search_youtube(
+        search_query,
+        limit,
+        resolve=False,
+        source_title=source_title or query,
+        source_artist=artist,
+    )
     if not results:
         return _json_error("No matching videos were found. Try a different search.", 404)
-    payload = {
+    payload_results = [
+        {**result, "videoIds": [result["videoId"]]} for result in results[:limit]
+    ]
+    return jsonify({
         "ok": True,
         "query": search_query,
-        "results": results[:limit],
-        "bestVideoId": results[0]["videoId"] if resolve else None,
-    }
-    return jsonify(payload)
+        "results": payload_results,
+        "bestVideoId": None,
+        "videoIds": [],
+    })
 
 
 @app.get("/related")
