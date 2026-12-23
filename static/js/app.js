@@ -65,7 +65,11 @@
     combinedSources: new Map(),
     combinedCovers: new Map(),
     queue: [],
+    // Manual "Add to Queue" entries are FIFO and play before playback resumes
+    // from state.queue at state.index. Kept separate from the main context.
+    upNextQueue: [],
     index: -1,
+    queuedCurrent: false,
     currentTrack: null,
     mode: null,
     shuffle: false,
@@ -190,6 +194,9 @@
     nowQueue: $("#now-queue"),
     queueLayer: $("#queue-layer"),
     queueNow: $("#queue-now"),
+    queueQueued: $("#queue-queued"),
+    queueUpNextList: $("#queue-upnext-list"),
+    queueClear: $("#queue-clear"),
     queueList: $("#queue-list"),
     queueCount: $("#queue-count"),
     queueEmpty: $("#queue-empty"),
@@ -440,18 +447,33 @@
     return `<span class="eq" aria-label="Current track"><span></span><span></span><span></span></span>`;
   }
 
-  function trackRowMarkup(track, number, scope, active) {
+  function trackRowMarkup(track, number, scope, active, options = {}) {
     const isPaused = active && !state.playing;
-    return `<li class="track-row${active ? " is-active" : ""}${isPaused ? " is-paused" : ""}"
+    const removable = Boolean(options.removable);
+    const addToQueue = options.addToQueue ?? (scope === "playlist");
+    const interactive = options.interactive ?? !removable;
+    const rowAttributes = interactive
+      ? `tabindex="0" role="button" aria-label="Play ${escapeAttr(track.title)} by ${escapeAttr(track.artist)}"`
+      : `role="listitem"`;
+    let queueAction = "";
+    if (removable) {
+      queueAction = `<button class="queue-remove-btn" type="button" data-queue-remove="${Number(options.queueIndex) || 0}" aria-label="Remove ${escapeAttr(track.title)} from queue" title="Remove from queue"><svg><use href="#i-close"/></svg></button>`;
+    } else if (addToQueue) {
+      queueAction = `<button class="queue-add-btn" type="button" data-add-to-queue aria-label="Add to Queue: ${escapeAttr(track.title)}" title="Add to Queue"><svg><use href="#i-plus"/></svg></button>`;
+    }
+    return `<li class="track-row${active ? " is-active" : ""}${isPaused ? " is-paused" : ""}${removable ? " is-queued-row" : ""}"
         data-track-key="${escapeAttr(track.key)}" data-scope="${scope}" data-number="${number}"
-        tabindex="0" role="button" aria-label="Play ${escapeAttr(track.title)} by ${escapeAttr(track.artist)}">
+        ${rowAttributes}>
       <span class="track-leading">${active ? eqMarkup() : `<span class="track-index">${number}</span>`}</span>
       ${trackImageMarkup(track)}
       <span class="track-copy">
         <span class="track-title"><span class="track-title-text">${escapeHTML(track.title)}</span>${track.explicit ? '<span class="explicit-badge" title="Explicit">E</span>' : ""}</span>
         <span class="track-artist">${escapeHTML(track.artist)}</span>
       </span>
-      <span class="track-duration">${formatTrackDuration(track)}</span>
+      <span class="track-actions">
+        <span class="track-duration">${formatTrackDuration(track)}</span>
+        ${queueAction}
+      </span>
     </li>`;
   }
 
@@ -609,7 +631,7 @@
         ? `<span class="loaded-badge" title="Already loaded in ${escapeAttr(loadedEntry.playlists.join(", "))}">In Playlist</span>`
         : "";
       return `
-      <button class="result-row${loadedEntry ? " is-loaded" : ""}" type="button" data-search-index="${index}"
+      <div class="result-row${loadedEntry ? " is-loaded" : ""}" role="button" tabindex="0" data-search-index="${index}"
         aria-label="Play ${escapeAttr(track.title)}">
         ${trackImageMarkup(track, "result-art-frame")}
         <span class="result-copy">
@@ -619,8 +641,11 @@
           </span>
           <span class="result-meta">${escapeHTML(track.artist)}</span>
         </span>
-        <span class="result-duration">${escapeHTML(track.durationText || formatTime(track.duration))}</span>
-      </button>
+        <span class="result-actions">
+          <span class="result-duration">${escapeHTML(track.durationText || formatTime(track.duration))}</span>
+          <button class="queue-add-btn" type="button" data-add-search-to-queue="${index}" aria-label="Add to Queue: ${escapeAttr(track.title)}" title="Add to Queue"><svg><use href="#i-plus"/></svg></button>
+        </span>
+      </div>
     `;
     }).join("");
     observeArtwork();
@@ -741,7 +766,7 @@
     const track = entry.track;
     const playlistLabel = entry.playlists.join(" · ");
     return `
-      <button class="loaded-match-row" type="button" data-loaded-match-index="${index}"
+      <div class="loaded-match-row" role="button" tabindex="0" data-loaded-match-index="${index}"
         aria-label="Play ${escapeAttr(track.title)} by ${escapeAttr(track.artist)} from ${escapeAttr(playlistLabel)}">
         ${loadedMatchArtMarkup(entry)}
         <span class="loaded-match-copy">
@@ -751,8 +776,11 @@
           </span>
           <span class="loaded-match-meta">${escapeHTML(track.artist)} · ${escapeHTML(playlistLabel)}</span>
         </span>
-        <span class="loaded-match-duration">${escapeHTML(formatTrackDuration(track))}</span>
-      </button>`;
+        <span class="result-actions">
+          <span class="loaded-match-duration">${escapeHTML(formatTrackDuration(track))}</span>
+          <button class="queue-add-btn" type="button" data-add-loaded-match-to-queue="${index}" aria-label="Add to Queue: ${escapeAttr(track.title)}" title="Add to Queue"><svg><use href="#i-plus"/></svg></button>
+        </span>
+      </div>`;
   }
 
   function renderLoadedMatches() {
@@ -886,7 +914,8 @@
 
   function updateTrackRows() {
     $$(".track-row").forEach((row) => {
-      const active = Boolean(state.currentTrack && row.dataset.trackKey === state.currentTrack.key);
+      const isQueuedRow = row.dataset.scope === "upnext";
+      const active = !isQueuedRow && Boolean(state.currentTrack && row.dataset.trackKey === state.currentTrack.key);
       row.classList.toggle("is-active", active);
       row.classList.toggle("is-paused", active && !state.playing);
       const leading = row.querySelector(".track-leading");
@@ -902,7 +931,22 @@
 
   function renderQueue() {
     const track = state.currentTrack;
-    const upcoming = state.index >= 0 ? state.queue.slice(state.index + 1) : [];
+    const queued = state.upNextQueue;
+    // Manual queue entries are shown in their own "Queued" section, so hide
+    // matching songs from the main "Up next" list to avoid duplicates.
+    const queuedKeys = new Set();
+    for (const item of queued) {
+      if (item.key) queuedKeys.add(`k:${item.key}`);
+      const identity = trackIdentity(item);
+      if (identity) queuedKeys.add(`i:${identity}`);
+    }
+    const isQueuedDuplicate = (item) => (
+      (item.key && queuedKeys.has(`k:${item.key}`))
+      || queuedKeys.has(`i:${trackIdentity(item)}`)
+    );
+    const upcoming = (state.index >= 0 ? state.queue.slice(state.index + 1) : [])
+      .map((item, offset) => ({ item, number: state.index + offset + 2 }))
+      .filter(({ item }) => !isQueuedDuplicate(item));
     if (track) {
       els.queueNow.hidden = false;
       els.queueNow.innerHTML = `<p class="eyebrow">Now playing</p>
@@ -911,13 +955,56 @@
       els.queueNow.hidden = true;
       els.queueNow.innerHTML = "";
     }
+    if (els.queueQueued) {
+      els.queueQueued.hidden = queued.length === 0;
+      if (els.queueClear) els.queueClear.hidden = queued.length === 0;
+      if (els.queueUpNextList) {
+        els.queueUpNextList.innerHTML = queued
+          .map((item, index) => trackRowMarkup(item, index + 1, "upnext", false, { removable: true, queueIndex: index }))
+          .join("");
+      }
+    }
     els.queueList.innerHTML = upcoming
-      .map((item, offset) => trackRowMarkup(item, state.index + offset + 2, "queue", false))
+      .map(({ item, number }) => trackRowMarkup(item, number, "queue", false))
       .join("");
     els.queueCount.textContent = upcoming.length ? `${upcoming.length} remaining` : "";
-    els.queueEmpty.hidden = Boolean(track) || upcoming.length > 0;
+    els.queueEmpty.hidden = Boolean(track) || upcoming.length > 0 || queued.length > 0;
     els.queueNote.hidden = state.mode !== "search";
     observeArtwork();
+  }
+
+  function addToUpNext(track) {
+    if (!track) return;
+    state.upNextQueue.push(track);
+    renderQueue();
+    prefetchNext();
+    toast(`Added to queue (#${state.upNextQueue.length})`);
+  }
+
+  function addPlaylistTrackToUpNext(key) {
+    const track = state.activePlaylist?.tracks?.find((item) => item.key === key);
+    if (track) addToUpNext(track);
+  }
+
+  function addSearchResultToUpNext(index) {
+    const track = state.searchResults[index];
+    if (track) addToUpNext(track);
+  }
+
+  function removeQueuedTrack(index) {
+    if (!Number.isInteger(index) || index < 0 || index >= state.upNextQueue.length) return;
+    const [removed] = state.upNextQueue.splice(index, 1);
+    renderQueue();
+    prefetchNext();
+    toast(`Removed “${removed.title}” from queue.`);
+  }
+
+  function clearUpNextQueue() {
+    if (!state.upNextQueue.length) return;
+    state.upNextQueue.length = 0;
+    renderQueue();
+    prefetchNext();
+    toast("Queue cleared.");
   }
 
   function renderAll() {
@@ -1981,10 +2068,20 @@
     return promise;
   }
 
-  // Silently resolve the next few queue tracks (normal or shuffled) so
-  // skipping reuses in-memory candidates instead of waiting on /search.
+  // Silently resolve the next few tracks (manual queue first, then the main
+  // queue, normal or shuffled) so skipping reuses in-memory candidates.
   function prefetchNext() {
-    const upcoming = state.queue.slice(state.index + 1, state.index + 1 + PREFETCH_AHEAD);
+    const mainUpcoming = state.index >= 0 ? state.queue.slice(state.index + 1) : state.queue.slice();
+    const upcoming = [];
+    const seen = new Set();
+    for (const next of [...state.upNextQueue, ...mainUpcoming]) {
+      if (!next) continue;
+      const identity = next.key || next.videoId || `${next.title}|${next.artist}`;
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      upcoming.push(next);
+      if (upcoming.length >= PREFETCH_AHEAD) break;
+    }
     if (!upcoming.length) {
       if (state.mode === "search") maybeQueueRelated();
       return;
@@ -2013,14 +2110,15 @@
       // auto-advance as soon as the pending related batch arrives.
       return state.relatedPromise || Promise.resolve(false);
     }
-    const upcoming = state.queue.length - state.index - 1;
+    const upcoming = state.queue.length - state.index - 1 + state.upNextQueue.length;
     if (!force && upcoming >= 3) return Promise.resolve(true);
     state.relatedLoading = true;
     const requestId = ++state.relatedRequestId;
     const seedKey = state.currentTrack.key;
     const seedTitle = state.currentTrack.title;
     const seedArtist = state.currentTrack.artist;
-    const excludes = state.queue
+    const relatedSources = [...state.queue, ...state.upNextQueue];
+    const excludes = relatedSources
       .map((track) => track.videoId)
       .filter(Boolean)
       .slice(-24);
@@ -2035,8 +2133,8 @@
         if (requestId !== state.relatedRequestId || state.mode !== "search" || state.currentTrack?.key !== seedKey) {
           return false;
         }
-        const existingVideoIds = new Set(state.queue.map((track) => track.videoId).filter(Boolean));
-        const existingTitles = new Set(state.queue.map((track) => track.title.toLowerCase()));
+        const existingVideoIds = new Set(relatedSources.map((track) => track.videoId).filter(Boolean));
+        const existingTitles = new Set(relatedSources.map((track) => track.title.toLowerCase()));
         const additions = [];
         for (const result of data.results || []) {
           if (!result.videoId || existingVideoIds.has(result.videoId)) continue;
@@ -2064,20 +2162,24 @@
           prefetchNext();
           if (state.endedPending) {
             state.endedPending = false;
-            playQueueIndex(state.index + 1);
+            if (!playNextQueuedTrack()) playQueueIndex(state.index + 1);
           }
           return true;
         }
         if (state.endedPending) {
           state.endedPending = false;
-          toast("No more related tracks were found.", "error");
-          renderPlayer();
+          if (!playNextQueuedTrack()) {
+            toast("No more related tracks were found.", "error");
+            renderPlayer();
+          }
         }
         return false;
       } catch (error) {
         if (requestId === state.relatedRequestId && state.endedPending) {
           state.endedPending = false;
-          toast(error.message || "Related tracks could not be loaded.", "error");
+          if (!playNextQueuedTrack()) {
+            toast(error.message || "Related tracks could not be loaded.", "error");
+          }
           renderPlayer();
         }
         return false;
@@ -2092,8 +2194,7 @@
     return promise;
   }
 
-  async function playQueueIndex(index) {
-    const track = state.queue[index];
+  async function playTrackNow(track, { fromQueue = false } = {}) {
     if (!track) {
       state.playing = false;
       state.buffering = false;
@@ -2102,7 +2203,7 @@
     }
     window.clearTimeout(state.startGuard);
     const requestId = ++state.currentRequest;
-    state.index = index;
+    state.queuedCurrent = fromQueue;
     state.currentTrack = track;
     state.playing = false;
     state.buffering = true;
@@ -2142,6 +2243,77 @@
     }
   }
 
+  async function playQueueIndex(index) {
+    const track = state.queue[index];
+    if (!track) {
+      state.playing = false;
+      state.buffering = false;
+      renderPlayer();
+      return;
+    }
+    state.index = index;
+    return playTrackNow(track, { fromQueue: false });
+  }
+
+  // Manual queue entries are FIFO and always play before the main context
+  // continues. state.index stays on the context track so playback resumes
+  // from the right place once the manual queue is empty.
+  function playNextQueuedTrack() {
+    if (!state.upNextQueue.length) return false;
+    const next = state.upNextQueue.shift();
+    renderQueue();
+    playTrackNow(next, { fromQueue: true });
+    return true;
+  }
+
+  function sameTrack(a, b) {
+    if (!a || !b) return false;
+    if (a.key && b.key && a.key === b.key) return true;
+    const identity = trackIdentity(a);
+    return Boolean(identity) && identity === trackIdentity(b);
+  }
+
+  function wrapSourceTracks() {
+    if (state.mode === "playlist") {
+      return state.activePlaylist?.tracks || [];
+    }
+    if (state.mode === "combined") {
+      const combined = collectCombinedTracks();
+      if (combined.tracks.length) {
+        state.combinedSources = combined.sources;
+        state.combinedCovers = combined.covers;
+      }
+      return combined.tracks.length ? combined.tracks : state.queue.slice();
+    }
+    return [];
+  }
+
+  // Playlist / combined queue end: never stop with "End of playlist". Jump to
+  // a random other track, or reshuffle the remaining tracks when Shuffle is on.
+  function playWrapAround() {
+    if (state.mode !== "playlist" && state.mode !== "combined") return false;
+    const source = wrapSourceTracks();
+    if (!source.length) return false;
+    const current = state.currentTrack;
+    let others = source.filter((track) => !sameTrack(track, current));
+    if (!others.length) others = source.slice(0, 1);
+    if (state.shuffle) {
+      state.queue = shuffleArray(others);
+      state.index = -1;
+      playQueueIndex(0);
+      return true;
+    }
+    state.queue = source.slice();
+    const candidates = [];
+    state.queue.forEach((track, index) => {
+      if (!sameTrack(track, current)) candidates.push(index);
+    });
+    if (!candidates.length) candidates.push(0);
+    const pick = candidates[Math.floor(Math.random() * candidates.length)];
+    playQueueIndex(pick);
+    return true;
+  }
+
   function togglePlayback() {
     if (!state.currentTrack) {
       if (state.activePlaylist?.tracks?.length) {
@@ -2155,7 +2327,11 @@
       return;
     }
     if (!state.ytReady || !state.player) {
-      playQueueIndex(Math.max(0, state.index));
+      if (state.queuedCurrent && state.currentTrack) {
+        playTrackNow(state.currentTrack, { fromQueue: true });
+      } else {
+        playQueueIndex(Math.max(0, state.index));
+      }
       return;
     }
     let playerState = null;
@@ -2177,11 +2353,23 @@
     }
   }
 
+  function restartCurrentTrack() {
+    state.currentTime = 0;
+    try {
+      state.player.seekTo(0, true);
+      state.player.playVideo();
+    } catch { /* no-op */ }
+    updateTimeUI();
+    updateMediaPosition();
+    updateMediaSessionState("playing");
+  }
+
   function nextTrack() {
     if (!state.currentTrack) {
       if (state.activePlaylist?.tracks?.length) startPlaylistFromStart();
       return;
     }
+    if (playNextQueuedTrack()) return;
     if (state.index < state.queue.length - 1) {
       playQueueIndex(state.index + 1);
       return;
@@ -2189,9 +2377,9 @@
     if (state.mode === "search") {
       state.endedPending = true;
       maybeQueueRelated({ force: true });
-    } else {
-      toast("End of playlist.");
+      return;
     }
+    playWrapAround();
   }
 
   function previousTrack() {
@@ -2200,15 +2388,20 @@
     try { time = state.player?.getCurrentTime?.() || 0; } catch { /* no-op */ }
     // Bluetooth / lock-screen previous is smart: after 3 seconds restart the
     // current song, otherwise step back to the previous queue track.
-    if (time > 3 || state.index <= 0) {
-      state.currentTime = 0;
-      try {
-        state.player.seekTo(0, true);
-        state.player.playVideo();
-      } catch { /* no-op */ }
-      updateTimeUI();
-      updateMediaPosition();
-      updateMediaSessionState("playing");
+    if (time > 3) {
+      restartCurrentTrack();
+      return;
+    }
+    if (state.queuedCurrent) {
+      if (state.index >= 0 && state.queue[state.index]) {
+        playQueueIndex(state.index);
+      } else {
+        restartCurrentTrack();
+      }
+      return;
+    }
+    if (state.index <= 0) {
+      restartCurrentTrack();
       return;
     }
     playQueueIndex(state.index - 1);
@@ -2216,11 +2409,12 @@
 
   async function handleTrackEnded() {
     const endedKey = state.currentTrack?.key;
+    if (playNextQueuedTrack()) return;
+    if (state.index < state.queue.length - 1) {
+      playQueueIndex(state.index + 1);
+      return;
+    }
     if (state.mode === "search") {
-      if (state.index < state.queue.length - 1) {
-        playQueueIndex(state.index + 1);
-        return;
-      }
       state.endedPending = true;
       await maybeQueueRelated({ force: true });
       if (state.currentTrack?.key === endedKey && state.endedPending) {
@@ -2229,17 +2423,13 @@
       }
       return;
     }
-    if (state.index < state.queue.length - 1) {
-      playQueueIndex(state.index + 1);
-    } else {
-      state.playing = false;
-      state.buffering = false;
-      state.currentTime = state.duration || 0;
-      renderPlayer();
-      updateTrackRows();
-      updateTimeUI();
-      toast("End of playlist.");
-    }
+    if (playWrapAround()) return;
+    state.playing = false;
+    state.buffering = false;
+    state.currentTime = state.duration || 0;
+    renderPlayer();
+    updateTrackRows();
+    updateTimeUI();
   }
 
   function handlePlaybackFailure(message) {
@@ -2257,10 +2447,11 @@
     const failedKey = state.currentTrack?.key;
     window.setTimeout(() => {
       if (state.currentTrack?.key !== failedKey) return;
-      if (state.mode === "playlist") {
+      if (playNextQueuedTrack()) return;
+      if (state.mode === "playlist" || state.mode === "combined") {
         if (state.index < state.queue.length - 1) {
           playQueueIndex(state.index + 1);
-        } else {
+        } else if (!playWrapAround()) {
           state.currentTime = state.duration || 0;
           updateTimeUI();
         }
@@ -2323,13 +2514,22 @@
     state.shuffle = !state.shuffle;
     if (state.mode === "playlist" && state.activePlaylist?.tracks?.length) {
       const playlistTracks = state.activePlaylist.tracks;
-      const currentKey = state.currentTrack?.key || null;
+      // When a manually queued song is playing, state.index still points at
+      // the main-context track; shuffle around that context, not the queued
+      // entry, so the main queue resumes in the right place.
+      const contextTrack = state.queuedCurrent ? state.queue[state.index] : state.currentTrack;
+      const contextKey = contextTrack?.key || null;
+      const playlistContext = contextKey
+        ? playlistTracks.find((track) => track.key === contextKey)
+        : null;
       if (state.shuffle) {
         // Fresh Fisher-Yates shuffle across ALL loaded playlist tracks: keep
         // the current song first, then every other track exactly once.
-        if (currentKey) {
-          const current = playlistTracks.find((track) => track.key === currentKey) || state.currentTrack;
-          state.queue = [current, ...shuffleArray(playlistTracks.filter((track) => track.key !== currentKey))];
+        if (playlistContext) {
+          state.queue = [playlistContext, ...shuffleArray(playlistTracks.filter((track) => track.key !== playlistContext.key))];
+          state.index = 0;
+        } else if (contextTrack && !state.queuedCurrent) {
+          state.queue = [contextTrack, ...shuffleArray(playlistTracks)];
           state.index = 0;
         } else {
           state.queue = shuffleArray(playlistTracks);
@@ -2337,10 +2537,10 @@
         }
       } else {
         state.queue = playlistTracks.slice();
-        if (currentKey) {
-          const restoredIndex = state.queue.findIndex((track) => track.key === currentKey);
+        if (contextKey) {
+          const restoredIndex = state.queue.findIndex((track) => track.key === contextKey);
           state.index = restoredIndex;
-          if (restoredIndex < 0) state.currentTrack = null;
+          if (restoredIndex < 0 && !state.queuedCurrent) state.currentTrack = null;
         } else {
           state.index = -1;
         }
@@ -2461,7 +2661,11 @@
         }
         syncMediaSessionHandlers();
         if (!state.player || !state.ytReady) {
-          playQueueIndex(Math.max(0, state.index));
+          if (state.queuedCurrent && state.currentTrack) {
+            playTrackNow(state.currentTrack, { fromQueue: true });
+          } else {
+            playQueueIndex(Math.max(0, state.index));
+          }
           return;
         }
         try {
@@ -2882,23 +3086,41 @@
     });
 
     els.trackList.addEventListener("click", (event) => {
+      const addButton = event.target.closest("[data-add-to-queue]");
+      if (addButton) {
+        event.stopPropagation();
+        const row = addButton.closest(".track-row");
+        if (row?.dataset.trackKey) addPlaylistTrackToUpNext(row.dataset.trackKey);
+        return;
+      }
       const row = event.target.closest(".track-row");
       if (row?.dataset.trackKey) playPlaylistTrack(row.dataset.trackKey);
     });
     els.trackList.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
+      if (event.target.closest("button")) return;
       const row = event.target.closest(".track-row");
       if (!row) return;
       event.preventDefault();
       playPlaylistTrack(row.dataset.trackKey);
     });
 
+    els.queueUpNextList?.addEventListener("click", (event) => {
+      const remove = event.target.closest("[data-queue-remove]");
+      if (!remove) return;
+      event.stopPropagation();
+      removeQueuedTrack(Number(remove.dataset.queueRemove));
+    });
+    els.queueClear?.addEventListener("click", clearUpNextQueue);
+
     els.queueList.addEventListener("click", (event) => {
+      if (event.target.closest("button")) return;
       const row = event.target.closest(".track-row");
       if (row?.dataset.trackKey) playQueueTrack(row.dataset.trackKey);
     });
     els.queueList.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
+      if (event.target.closest("button")) return;
       const row = event.target.closest(".track-row");
       if (!row) return;
       event.preventDefault();
@@ -2945,13 +3167,42 @@
     els.searchInput.addEventListener("search", handleSearchTyping);
     bindHomeSwipe();
     els.loadedMatchList.addEventListener("click", (event) => {
+      const addButton = event.target.closest("[data-add-loaded-match-to-queue]");
+      if (addButton) {
+        event.stopPropagation();
+        const entry = state.loadedMatches[Number(addButton.dataset.addLoadedMatchToQueue)];
+        if (entry?.track) addToUpNext(entry.track);
+        return;
+      }
       const row = event.target.closest("[data-loaded-match-index]");
       if (!row) return;
       playLoadedEntry(Number(row.dataset.loadedMatchIndex));
     });
+    els.loadedMatchList.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      if (event.target.closest("button")) return;
+      const row = event.target.closest("[data-loaded-match-index]");
+      if (!row) return;
+      event.preventDefault();
+      playLoadedEntry(Number(row.dataset.loadedMatchIndex));
+    });
     els.searchResults.addEventListener("click", (event) => {
+      const addButton = event.target.closest("[data-add-search-to-queue]");
+      if (addButton) {
+        event.stopPropagation();
+        addSearchResultToUpNext(Number(addButton.dataset.addSearchToQueue));
+        return;
+      }
       const row = event.target.closest("[data-search-index]");
       if (!row) return;
+      playSearchResult(Number(row.dataset.searchIndex));
+    });
+    els.searchResults.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      if (event.target.closest("button")) return;
+      const row = event.target.closest("[data-search-index]");
+      if (!row) return;
+      event.preventDefault();
       playSearchResult(Number(row.dataset.searchIndex));
     });
 
@@ -3061,7 +3312,7 @@
 
   function registerServiceWorker() {
     if (!("serviceWorker" in navigator) || window.location.protocol === "file:") return;
-    navigator.serviceWorker.register("/sw.js?v=6").catch(() => {
+    navigator.serviceWorker.register("/sw.js?v=7").catch(() => {
       // The app remains fully usable without offline caching.
     });
   }

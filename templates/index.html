@@ -12,11 +12,11 @@
   <title>VIKAS — Music</title>
   <link rel="icon" href="/static/logo.jpg" type="image/jpeg">
   <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
-  <link rel="manifest" href="/manifest.json?v=6">
+  <link rel="manifest" href="/manifest.json?v=7">
   <link rel="preconnect" href="https://www.youtube.com">
   <link rel="preconnect" href="https://i.ytimg.com">
   <link rel="preconnect" href="https://i.scdn.co">
-  <link rel="stylesheet" href="/static/css/app.css?v=6">
+  <link rel="stylesheet" href="/static/css/app.css?v=7">
 </head>
 <body class="splash-open">
   <svg class="svg-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -325,6 +325,13 @@
       </header>
       <div class="queue-body">
         <div class="queue-now" id="queue-now" hidden></div>
+        <div class="queue-queued" id="queue-queued" hidden>
+          <div class="queue-heading">
+            <span>Queued</span>
+            <button class="queue-clear-btn" id="queue-clear" type="button" aria-label="Clear queue" title="Clear queue">Clear</button>
+          </div>
+          <ol class="track-list queue-list queue-queued-list" id="queue-upnext-list" aria-label="Queued songs"></ol>
+        </div>
         <div class="queue-heading">
           <span>Up next</span>
           <span id="queue-count"></span>
@@ -404,6 +411,6 @@
   <noscript>
     <div class="noscript">VIKAS needs JavaScript for playback.</div>
   </noscript>
-  <script src="/static/js/app.js?v=6" defer></script>
+  <script src="/static/js/app.js?v=7" defer></script>
 </body>
 </html>
