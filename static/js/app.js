@@ -20,6 +20,38 @@
   // YouTube error 101/150 means the uploader blocked embedded playback.
   const FAILOVER_ERROR_CODES = new Set([101, 150]);
   const ERROR_BURST_MS = 100;
+  const HOME_SWIPE_MIN_X = 56;
+  const HOME_SWIPE_MAX_Y = 48;
+
+  // Playlist-name driven background themes. The order sets priority when a
+  // name contains emoji or keywords from more than one family.
+  const HOME_THEME_RULES = [
+    {
+      id: "warm",
+      emojis: ["🔥", "❤️", "❤", "♥️", "♥", "⚡", "🧡", "🟠", "🟥"],
+      words: ["fire", "flame", "flames", "crimson", "red", "heart", "love", "hot", "burn", "electric", "energy", "thunder", "bolt"],
+    },
+    {
+      id: "ocean",
+      emojis: ["💙", "🌊", "🌧️", "🌧", "💧", "🩵", "🔵", "🐬", "🐳"],
+      words: ["blue", "ocean", "sea", "wave", "waves", "rain", "storm", "water", "tide", "river", "deep", "aqua"],
+    },
+    {
+      id: "midnight",
+      emojis: ["💜", "🌙", "✨", "🌌", "🔮", "💫", "🌠", "🪐", "🟣"],
+      words: ["purple", "violet", "midnight", "moon", "night", "dream", "magic", "galaxy", "star", "stars", "cosmic", "lunar", "sleep"],
+    },
+    {
+      id: "emerald",
+      emojis: ["💚", "🌿", "🎧", "🍀", "🌱", "🌲", "🌴", "🟢"],
+      words: ["green", "emerald", "leaf", "forest", "jungle", "nature", "plant", "garden", "mint", "eco", "spotify", "chill"],
+    },
+    {
+      id: "gold",
+      emojis: ["💛", "☀️", "☀", "⭐", "🌟", "🌞", "🌻", "🟡", "🟨"],
+      words: ["gold", "golden", "amber", "yellow", "sun", "sunny", "shine", "light", "summer", "honey", "glow"],
+    },
+  ];
 
   // In-memory ranked YouTube candidates, keyed by title|artist|duration.
   const searchCache = new Map();
@@ -77,6 +109,10 @@
     mediaSessionKey: null,
     aodActive: false,
     relatedRequestId: 0,
+    addSongResults: [],
+    addSongLoading: false,
+    addSongRequestId: 0,
+    addSongTargetId: null,
     started: false,
     initialized: false,
   };
@@ -97,11 +133,17 @@
     loadPlaylistBtn: $("#load-playlist-btn"),
     playlistError: $("#playlist-error"),
     activePlaylist: $("#active-playlist"),
-    playlistCover: $("#playlist-cover"),
+    playlistCollage: $("#playlist-collage"),
     playlistName: $("#playlist-name"),
     playlistMeta: $("#playlist-meta"),
     playlistPlay: $("#playlist-play"),
     playlistShuffle: $("#playlist-shuffle"),
+    addSongBtn: $("#add-song-btn"),
+    homePager: $("#home-pager"),
+    playlistPrev: $("#playlist-prev"),
+    playlistNext: $("#playlist-next"),
+    playlistPosition: $("#playlist-position"),
+    swipeHint: $("#swipe-hint"),
     trackList: $("#track-list"),
     homeEmpty: $("#home-empty"),
     browseSaved: $("#browse-saved"),
@@ -120,7 +162,7 @@
     clearSaved: $("#clear-saved"),
     shuffleAll: $("#shuffle-all"),
     shuffleAllCount: $("#shuffle-all-count"),
-    libraryGoHome: $("#library-go-home"),
+    libraryFocusLoader: $("#library-focus-loader"),
     installApp: $("#install-app"),
     tabs: $$(".tab"),
     miniPlayer: $("#mini-player"),
@@ -152,6 +194,14 @@
     queueCount: $("#queue-count"),
     queueEmpty: $("#queue-empty"),
     queueNote: $("#queue-note"),
+    addSongLayer: $("#add-song-layer"),
+    addSongTarget: $("#add-song-target"),
+    addSongForm: $("#add-song-form"),
+    addSongInput: $("#add-song-input"),
+    addSongSubmit: $("#add-song-submit"),
+    addSongStatus: $("#add-song-status"),
+    addSongResults: $("#add-song-results"),
+    addSongEmpty: $("#add-song-empty"),
     toastRegion: $("#toast-region"),
     aodToggle: $("#aod-toggle"),
     nowAod: $("#now-aod"),
@@ -398,7 +448,7 @@
       <span class="track-leading">${active ? eqMarkup() : `<span class="track-index">${number}</span>`}</span>
       ${trackImageMarkup(track)}
       <span class="track-copy">
-        <span class="track-title">${escapeHTML(track.title)}${track.explicit ? '<span class="explicit-badge" title="Explicit">E</span>' : ""}</span>
+        <span class="track-title"><span class="track-title-text">${escapeHTML(track.title)}</span>${track.explicit ? '<span class="explicit-badge" title="Explicit">E</span>' : ""}</span>
         <span class="track-artist">${escapeHTML(track.artist)}</span>
       </span>
       <span class="track-duration">${formatTrackDuration(track)}</span>
@@ -409,43 +459,132 @@
     return Boolean(state.currentTrack && track && state.currentTrack.key === track.key);
   }
 
+  function themeForPlaylist(name) {
+    const raw = String(name || "").trim();
+    if (!raw) return "default";
+    for (const rule of HOME_THEME_RULES) {
+      if (rule.emojis.some((emoji) => raw.includes(emoji))) return rule.id;
+    }
+    const lower = raw.toLowerCase();
+    for (const rule of HOME_THEME_RULES) {
+      if (rule.words.some((word) => new RegExp(`\\b${word}\\b`).test(lower))) return rule.id;
+    }
+    return "default";
+  }
+
+  function syncHomeTheme() {
+    if (!document.body) return;
+    const playlist = state.activePlaylist;
+    const theme = playlist ? themeForPlaylist(playlist.name) : "default";
+    if (document.body.dataset.homeTheme !== theme) {
+      document.body.dataset.homeTheme = theme;
+    }
+    document.body.classList.toggle("home-active", state.view === "home" && Boolean(playlist));
+  }
+
+  function collagePicks(playlist) {
+    const tracks = playlist.tracks || [];
+    const picks = [];
+    const used = new Set();
+    const add = (track) => {
+      if (!track || picks.length >= 4) return false;
+      const identity = track.key || `${track.title}|${track.artist}`;
+      if (used.has(identity)) return false;
+      used.add(identity);
+      picks.push(track);
+      return true;
+    };
+    // Prefer tracks with distinct artwork so the collage looks varied.
+    const seenArt = new Set();
+    for (const track of tracks) {
+      if (picks.length >= 4) break;
+      const src = track.artwork || "";
+      if (!src || seenArt.has(src)) continue;
+      seenArt.add(src);
+      add(track);
+    }
+    if (picks.length && picks.length < 4) {
+      for (const track of tracks) {
+        if (picks.length >= 4) break;
+        add(track);
+      }
+    }
+    if (!picks.length) {
+      for (const track of tracks.slice(0, 4)) add(track);
+    }
+    if (!picks.length) return [];
+    if (picks.length === 1) return picks;
+    const base = picks.slice();
+    let index = 0;
+    while (picks.length < 4) {
+      picks.push(base[index % base.length]);
+      index += 1;
+    }
+    return picks.slice(0, 4);
+  }
+
+  function renderCollage(playlist) {
+    if (!els.playlistCollage) return;
+    const picks = collagePicks(playlist);
+    const items = picks.length ? picks : [null];
+    els.playlistCollage.classList.toggle("is-single", items.length === 1);
+    els.playlistCollage.innerHTML = items.map((track) => {
+      const needsArt = Boolean(track?.spotifyId && !track.artwork);
+      const src = track?.artwork || playlist.cover || LOGO;
+      return `<span class="cover-frame collage-tile">
+        <span class="cover-fallback" aria-hidden="true">V</span>
+        <img src="${escapeAttr(src)}" alt="" draggable="false"
+          ${needsArt ? `data-needs-art="true" data-spotify-id="${escapeAttr(track.spotifyId)}"` : ""}
+          onerror="this.remove()">
+      </span>`;
+    }).join("");
+  }
+
   function renderPlaylist() {
     const playlist = state.activePlaylist;
+    syncHomeTheme();
     if (!playlist) {
       els.activePlaylist.hidden = true;
       els.homeEmpty.hidden = false;
+      els.trackList.innerHTML = "";
+      els.homePager.hidden = true;
+      els.swipeHint.hidden = true;
+      document.title = "VIKAS — Music";
       return;
     }
     els.activePlaylist.hidden = false;
     els.homeEmpty.hidden = true;
     els.playlistName.textContent = playlist.name;
-    els.playlistMeta.textContent = `${playlist.tracks.length} ${playlist.tracks.length === 1 ? "track" : "tracks"} · ${playlist.owner}`;
-    if (playlist.url) {
-      els.playlistUrl.value = playlist.url;
-      els.clearPlaylistUrl.hidden = false;
-    }
-    if (playlist.cover) {
-      setImage(els.playlistCover, playlist.cover);
-    } else {
-      els.playlistCover.removeAttribute("src");
-      els.playlistCover.dataset.failed = "0";
-      els.playlistCover.style.display = "none";
-    }
+    const total = playlist.tracks.length;
+    els.playlistMeta.textContent = `${total} ${total === 1 ? "track" : "tracks"} · ${playlist.owner || "Spotify"}`;
+    renderCollage(playlist);
+    const savedCount = state.saved.length;
+    const savedIndex = state.saved.findIndex((item) => item.id === playlist.id);
+    els.homePager.hidden = savedCount < 2;
+    els.swipeHint.hidden = savedCount < 2;
+    els.playlistPosition.textContent = `${savedIndex >= 0 ? savedIndex + 1 : 1} / ${Math.max(savedCount, 1)}`;
     els.trackList.innerHTML = playlist.tracks
       .map((track, index) => trackRowMarkup(track, index + 1, "playlist", isCurrentTrack(track)))
       .join("");
     updateShuffleUI();
     observeArtwork();
+    document.title = `${playlist.name} · VIKAS`;
   }
 
   function renderSaved() {
     const count = state.saved.length;
     els.libraryCount.textContent = `${count} ${count === 1 ? "playlist" : "playlists"}`;
     els.clearSaved.hidden = count === 0;
-    els.savedGrid.innerHTML = state.saved.map((playlist) => `
-      <div class="saved-card" data-playlist-id="${escapeAttr(playlist.id)}" role="button" tabindex="0"
+    els.savedGrid.innerHTML = state.saved.map((playlist) => {
+      const active = state.activePlaylist?.id === playlist.id;
+      return `
+      <div class="saved-card${active ? " is-active" : ""}" data-playlist-id="${escapeAttr(playlist.id)}" role="button" tabindex="0"
         aria-label="Open ${escapeAttr(playlist.name)}">
         ${imageMarkup(playlist.cover, "saved-cover-frame", "")}
+        <button class="saved-add" type="button" data-add-song-to="${escapeAttr(playlist.id)}"
+          aria-label="Add song to ${escapeAttr(playlist.name)}" title="Add song">
+          <svg><use href="#i-plus"/></svg>
+        </button>
         <button class="saved-remove" type="button" data-remove-playlist="${escapeAttr(playlist.id)}"
           aria-label="Remove ${escapeAttr(playlist.name)} from saved playlists" title="Remove">
           <svg><use href="#i-close"/></svg>
@@ -453,7 +592,8 @@
         <p class="saved-name">${escapeHTML(playlist.name)}</p>
         <p class="saved-meta">${playlist.tracks.length} ${playlist.tracks.length === 1 ? "track" : "tracks"}</p>
       </div>
-    `).join("");
+    `;
+    }).join("");
     els.libraryEmpty.hidden = count > 0;
     updateShuffleAllButton();
     updateLoadedMatches();
@@ -658,10 +798,7 @@
     if (!entry || !playlist?.tracks?.length) return;
     if (!playlist.tracks.some((track) => track.key === entry.track.key)) return;
     if (state.activePlaylist?.id !== playlist.id) {
-      state.activePlaylist = playlist;
-      state.lastPlaylistId = playlist.id;
-      safeWrite(STORAGE.last, playlist.id);
-      renderPlaylist();
+      showPlaylist(playlist);
     }
     playPlaylistTrack(entry.track.key);
   }
@@ -804,13 +941,14 @@
       if (active) tab.setAttribute("aria-current", "page");
       else tab.removeAttribute("aria-current");
     });
+    syncHomeTheme();
     window.scrollTo({ top: 0, behavior: "auto" });
   }
 
   function scrollToPlaylist() {
     if (!state.activePlaylist) return;
     window.requestAnimationFrame(() => {
-      els.activePlaylist.scrollIntoView({ behavior: "smooth", block: "start" });
+      window.scrollTo({ top: 0, behavior: "smooth" });
     });
   }
 
@@ -907,10 +1045,51 @@
     renderPlayer();
     renderQueue();
     updateTrackRows();
+    renderSaved();
     switchView("home");
     if (autoplay) {
       startPlaylistFromStart();
     }
+  }
+
+  // Switch the visible Home playlist without interrupting a song that is
+  // already playing (used by swipe gestures and the pager arrows).
+  function showPlaylist(playlist, { direction = null } = {}) {
+    if (!playlist) return;
+    const changed = state.activePlaylist?.id !== playlist.id;
+    state.activePlaylist = playlist;
+    state.lastPlaylistId = playlist.id;
+    safeWrite(STORAGE.last, playlist.id);
+    if (!state.currentTrack && state.mode !== "search" && state.mode !== "combined") {
+      state.mode = "playlist";
+      state.queue = playlist.tracks.slice();
+      state.index = -1;
+    }
+    renderPlaylist();
+    renderSaved();
+    if (changed) updateTrackRows();
+    if (direction) {
+      const stage = els.activePlaylist;
+      stage.classList.remove("is-entering-next", "is-entering-prev");
+      void stage.offsetWidth;
+      stage.classList.add(direction === "next" ? "is-entering-next" : "is-entering-prev");
+      window.setTimeout(() => {
+        stage.classList.remove("is-entering-next", "is-entering-prev");
+      }, 360);
+    }
+    window.scrollTo({ top: 0, behavior: "auto" });
+  }
+
+  // Swipe right → next playlist, swipe left → previous playlist (wrapping).
+  function stepPlaylist(delta) {
+    const list = state.saved;
+    if (list.length < 2) return;
+    let index = list.findIndex((item) => item.id === state.activePlaylist?.id);
+    if (index < 0) index = 0;
+    const nextIndex = (index + delta + list.length) % list.length;
+    const next = list[nextIndex];
+    if (!next || next.id === state.activePlaylist?.id) return;
+    showPlaylist(next, { direction: delta > 0 ? "next" : "prev" });
   }
 
   function startPlaylistFromStart() {
@@ -1073,12 +1252,212 @@
     maybeQueueRelated({ force: true });
   }
 
+  function setAddSongStatus(message = "") {
+    els.addSongStatus.textContent = message;
+    els.addSongStatus.hidden = !message;
+    syncAddSongEmpty();
+  }
+
+  function syncAddSongEmpty() {
+    if (!els.addSongEmpty) return;
+    const hasResults = state.addSongResults.length > 0;
+    const hasStatus = Boolean(els.addSongStatus.textContent.trim());
+    els.addSongEmpty.hidden = state.addSongLoading || hasResults || hasStatus;
+  }
+
+  function addSongTargetPlaylist() {
+    return state.saved.find((item) => item.id === state.addSongTargetId)
+      || state.activePlaylist
+      || null;
+  }
+
+  function openAddSongSheet(playlistId = null) {
+    const playlist = playlistId
+      ? state.saved.find((item) => item.id === playlistId)
+      : (state.activePlaylist || null);
+    if (!playlist) {
+      toast("Load a playlist first.");
+      switchView("library");
+      return;
+    }
+    state.addSongTargetId = playlist.id;
+    state.addSongRequestId += 1;
+    state.addSongLoading = false;
+    state.addSongResults = [];
+    els.addSongTarget.textContent = `Add to “${playlist.name}”`;
+    els.addSongInput.value = "";
+    els.addSongResults.innerHTML = "";
+    els.addSongSubmit.disabled = false;
+    setAddSongStatus("");
+    openSheet(els.addSongLayer);
+    window.setTimeout(() => {
+      if (!els.addSongLayer.hidden) els.addSongInput.focus({ preventScroll: true });
+    }, 280);
+  }
+
+  function renderAddSongResults() {
+    const playlist = addSongTargetPlaylist();
+    const existingKeys = new Set();
+    if (playlist) {
+      for (const track of playlist.tracks || []) {
+        if (track.key) existingKeys.add(track.key);
+        if (track.videoId) existingKeys.add(`yt-${track.videoId}`);
+        const identity = trackIdentity(track);
+        if (identity) existingKeys.add(identity);
+      }
+    }
+    els.addSongResults.innerHTML = state.addSongResults.map((track, index) => {
+      const identity = trackIdentity(track);
+      const already = Boolean(
+        existingKeys.has(track.key) || (identity && existingKeys.has(identity)),
+      );
+      const label = already
+        ? `Already in playlist: ${track.title}`
+        : `Add ${track.title} by ${track.artist} to this playlist`;
+      return `
+      <button class="result-row add-song-row${already ? " is-added" : ""}" type="button"
+        data-add-result-index="${index}"${already ? " disabled" : ""} aria-label="${escapeAttr(label)}">
+        ${trackImageMarkup(track, "result-art-frame")}
+        <span class="result-copy">
+          <span class="result-title">${escapeHTML(track.title)}</span>
+          <span class="result-meta">${escapeHTML(track.artist)} · ${escapeHTML(formatTime(track.duration))}</span>
+        </span>
+        <span class="add-song-action">${already ? "Added" : "+ Add"}</span>
+      </button>`;
+    }).join("");
+    observeArtwork();
+    syncAddSongEmpty();
+  }
+
+  async function runAddSongSearch(rawQuery) {
+    const query = String(rawQuery || "").trim();
+    if (!query) {
+      els.addSongInput.focus();
+      return;
+    }
+    if (state.addSongLoading) return;
+    const requestId = ++state.addSongRequestId;
+    state.addSongLoading = true;
+    state.addSongResults = [];
+    els.addSongResults.innerHTML = "";
+    els.addSongSubmit.disabled = true;
+    setAddSongStatus("Searching…");
+    try {
+      const data = await apiJSON(`/search?q=${encodeURIComponent(query)}&limit=12`, {}, 25000);
+      if (requestId !== state.addSongRequestId) return;
+      state.addSongResults = (data.results || []).map((result, index) => normalizeTrack({
+        key: `yt-${result.videoId}`,
+        videoId: result.videoId,
+        videoIds: Array.isArray(result.videoIds) ? result.videoIds : [result.videoId],
+        title: result.title,
+        artist: result.channel || "YouTube",
+        artwork: result.artwork,
+        duration: result.duration,
+        durationText: result.durationText,
+        source: "youtube",
+      }, index));
+      setAddSongStatus(state.addSongResults.length ? "" : "No songs found. Try another search.");
+      renderAddSongResults();
+    } catch (error) {
+      if (requestId !== state.addSongRequestId) return;
+      state.addSongResults = [];
+      setAddSongStatus(error.message || "Search failed. Try again.");
+      renderAddSongResults();
+    } finally {
+      if (requestId === state.addSongRequestId) {
+        state.addSongLoading = false;
+        els.addSongSubmit.disabled = false;
+        syncAddSongEmpty();
+      }
+    }
+  }
+
+  function addSongResultToPlaylist(index) {
+    const result = state.addSongResults[index];
+    const playlist = addSongTargetPlaylist();
+    if (!result || !playlist) return;
+    const identity = trackIdentity(result);
+    const duplicate = (playlist.tracks || []).some((track) => {
+      if (track.key === result.key) return true;
+      if (result.videoId && track.videoId === result.videoId) return true;
+      return Boolean(identity && trackIdentity(track) === identity);
+    });
+    if (duplicate) {
+      toast("That song is already in this playlist.");
+      renderAddSongResults();
+      return;
+    }
+    const usedKeys = new Set((playlist.tracks || []).map((track) => track.key));
+    let key = result.key || `yt-${result.videoId || Date.now()}`;
+    if (usedKeys.has(key)) {
+      let suffix = 2;
+      while (usedKeys.has(`${key}-${suffix}`)) suffix += 1;
+      key = `${key}-${suffix}`;
+    }
+    const added = normalizeTrack({
+      key,
+      videoId: result.videoId,
+      videoIds: result.videoIds,
+      title: result.title,
+      artist: result.artist,
+      artwork: result.artwork,
+      duration: result.duration,
+      source: "youtube",
+    }, playlist.tracks.length);
+    playlist.tracks.push(added);
+    playlist.updatedAt = Date.now();
+    if (state.activePlaylist?.id === playlist.id) {
+      state.activePlaylist = playlist;
+      if (state.mode === "playlist" && !state.shuffle && !state.currentTrack) {
+        state.queue = playlist.tracks.slice();
+        state.index = -1;
+      }
+      renderPlaylist();
+      renderQueue();
+      updateTrackRows();
+    }
+    persistSaved();
+    renderSaved();
+    renderAddSongResults();
+    toast(`Added “${added.title}” to “${playlist.name}”.`);
+  }
+
   function removeSavedPlaylist(id) {
     const playlist = state.saved.find((item) => item.id === id);
+    const wasActive = state.activePlaylist?.id === id;
     state.saved = state.saved.filter((item) => item.id !== id);
-    if (state.lastPlaylistId === id) {
-      state.lastPlaylistId = null;
-      safeWrite(STORAGE.last, null);
+    if (wasActive) {
+      const next = state.saved[0] || null;
+      state.activePlaylist = next;
+      if (next) {
+        state.lastPlaylistId = next.id;
+        safeWrite(STORAGE.last, next.id);
+        if (state.mode === "playlist" && !state.currentTrack) {
+          state.queue = next.tracks.slice();
+          state.index = -1;
+        }
+      } else {
+        state.lastPlaylistId = null;
+        safeWrite(STORAGE.last, null);
+        if (state.mode === "playlist") {
+          state.queue = [];
+          state.index = -1;
+          state.currentTrack = null;
+          state.playing = false;
+          state.buffering = false;
+          renderPlayer();
+          renderQueue();
+        }
+      }
+      renderPlaylist();
+      updateTrackRows();
+      if (state.addSongTargetId === id) {
+        state.addSongTargetId = next?.id || null;
+        if (state.addSongLayer && !state.addSongLayer.hidden) closeSheet(els.addSongLayer);
+      }
+    } else if (state.lastPlaylistId === id) {
+      state.lastPlaylistId = state.activePlaylist?.id || null;
+      safeWrite(STORAGE.last, state.lastPlaylistId);
     }
     persistSaved();
     renderSaved();
@@ -1147,10 +1526,16 @@
 
   function restoreLastPlaylist() {
     const lastId = state.lastPlaylistId;
-    if (!lastId) return;
-    const playlist = state.saved.find((item) => item.id === lastId);
-    if (!playlist) return;
+    const playlist = (lastId && state.saved.find((item) => item.id === lastId))
+      || state.saved[0]
+      || null;
+    if (!playlist) {
+      state.activePlaylist = null;
+      return;
+    }
     state.activePlaylist = playlist;
+    state.lastPlaylistId = playlist.id;
+    safeWrite(STORAGE.last, playlist.id);
     state.mode = "playlist";
     state.queue = playlist.tracks.slice();
     state.index = -1;
@@ -1785,7 +2170,10 @@
       }
       state.buffering = true;
       renderPlayer();
+      syncMediaSessionHandlers();
       state.player.playVideo();
+      updateMediaSessionState("playing");
+      updateMediaPosition();
     }
   }
 
@@ -1909,6 +2297,7 @@
       const duration = state.player.getDuration();
       if (Number.isFinite(time)) state.currentTime = Math.max(0, time);
       if (Number.isFinite(duration) && duration > 0) state.duration = duration;
+      if (state.playing) updateMediaSessionState("playing");
       updateTimeUI();
       updateMediaPosition();
     } catch {
@@ -2039,9 +2428,15 @@
   function updateMediaPosition() {
     if (!("mediaSession" in navigator) || !navigator.mediaSession.setPositionState) return;
     if (!state.currentTrack) return;
-    const duration = Number(state.duration) || 0;
-    if (!Number.isFinite(duration) || duration <= 0) return;
-    const position = Math.min(Math.max(0, Number(state.currentTime) || 0), duration);
+    const rawDuration = Number(state.duration);
+    if (!Number.isFinite(rawDuration) || rawDuration <= 0) return;
+    const duration = Math.max(0.001, rawDuration);
+    const rawPosition = Number(state.currentTime);
+    const position = Math.min(
+      Math.max(0, Number.isFinite(rawPosition) ? rawPosition : 0),
+      duration,
+    );
+    if (!Number.isFinite(position)) return;
     try {
       navigator.mediaSession.setPositionState({
         duration,
@@ -2064,6 +2459,7 @@
           togglePlayback();
           return;
         }
+        syncMediaSessionHandlers();
         if (!state.player || !state.ytReady) {
           playQueueIndex(Math.max(0, state.index));
           return;
@@ -2071,7 +2467,11 @@
         try {
           const playerState = state.player.getPlayerState();
           const YTState = window.YT?.PlayerState || {};
-          if (playerState === YTState.PLAYING || playerState === YTState.BUFFERING) return;
+          if (playerState === YTState.PLAYING || playerState === YTState.BUFFERING) {
+            updateMediaSessionState("playing");
+            updateMediaPosition();
+            return;
+          }
           if (playerState === YTState.ENDED) {
             state.currentTime = 0;
             state.player.seekTo(0, true);
@@ -2080,6 +2480,7 @@
           renderPlayer();
           state.player.playVideo();
           updateMediaSessionState("playing");
+          updateMediaPosition();
         } catch {
           togglePlayback();
         }
@@ -2093,8 +2494,8 @@
       },
       previoustrack: previousTrack,
       nexttrack: nextTrack,
-      seekbackward: (details = {}) => seekTo(Math.max(0, (state.currentTime || 0) - (details.seekOffset || 10))),
-      seekforward: (details = {}) => seekTo((state.currentTime || 0) + (details.seekOffset || 10)),
+      seekbackward: (details = {}) => seekTo(Math.max(0, (state.currentTime || 0) - (Number(details.seekOffset) || 10))),
+      seekforward: (details = {}) => seekTo((state.currentTime || 0) + (Number(details.seekOffset) || 10)),
       seekto: (details = {}) => {
         if (!details || !Number.isFinite(details.seekTime)) return;
         seekTo(details.seekTime);
@@ -2293,6 +2694,122 @@
     });
   }
 
+  function bindHomeSwipe() {
+    if (!els.homeView) return;
+    let touchGesture = null;
+    let pointerGesture = null;
+    let suppressClick = false;
+
+    const isInteractiveTarget = (target) => (
+      target instanceof Element
+      && Boolean(target.closest("button, a, input, textarea, select, [data-close]"))
+    );
+
+    const swipeStep = (gesture, endX, endY) => {
+      if (!gesture || !gesture.valid || gesture.axis !== "x") return 0;
+      const dx = endX - gesture.x;
+      const dy = endY - gesture.y;
+      if (Math.abs(dx) < HOME_SWIPE_MIN_X) return 0;
+      if (Math.abs(dy) > HOME_SWIPE_MAX_Y) return 0;
+      if (Math.abs(dx) < Math.abs(dy) * 1.5) return 0;
+      return dx > 0 ? 1 : -1;
+    };
+
+    const trackAxis = (gesture, dx, dy) => {
+      if (!gesture.axis) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        // Bind each gesture to one axis: vertical drags scroll and must never switch playlists.
+        gesture.axis = Math.abs(dx) > Math.abs(dy) * 1.2 ? "x" : "y";
+        if (gesture.axis === "y") gesture.valid = false;
+        return;
+      }
+      if (gesture.axis === "x" && Math.abs(dy) > Math.abs(dx) * 0.8) gesture.valid = false;
+    };
+
+    const finish = (gesture, endX, endY, { mouse = false } = {}) => {
+      const step = swipeStep(gesture, endX, endY);
+      if (!step) return;
+      if (mouse) {
+        suppressClick = true;
+        window.setTimeout(() => { suppressClick = false; }, 60);
+      }
+      stepPlaylist(step);
+    };
+
+    // A mouse swipe that ends over a song row must not also play that row.
+    els.homeView.addEventListener("click", (event) => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+    }, true);
+
+    els.homeView.addEventListener("touchstart", (event) => {
+      if (state.aodActive || event.touches.length !== 1 || state.saved.length < 2) {
+        touchGesture = null;
+        return;
+      }
+      if (isInteractiveTarget(event.target)) {
+        touchGesture = null;
+        return;
+      }
+      const touch = event.touches[0];
+      touchGesture = { x: touch.clientX, y: touch.clientY, axis: null, valid: true };
+    }, { passive: true });
+
+    els.homeView.addEventListener("touchmove", (event) => {
+      if (!touchGesture) return;
+      if (event.touches.length !== 1) {
+        touchGesture.valid = false;
+        return;
+      }
+      const touch = event.touches[0];
+      trackAxis(touchGesture, touch.clientX - touchGesture.x, touch.clientY - touchGesture.y);
+    }, { passive: true });
+
+    els.homeView.addEventListener("touchend", (event) => {
+      const gesture = touchGesture;
+      touchGesture = null;
+      const touch = event.changedTouches?.[0];
+      if (!gesture || !touch) return;
+      finish(gesture, touch.clientX, touch.clientY);
+    }, { passive: true });
+    els.homeView.addEventListener("touchcancel", () => { touchGesture = null; }, { passive: true });
+
+    // Desktop / pointer fallback. Real touch input is handled above; mouse
+    // drags and synthetic pointer gestures are handled here.
+    els.homeView.addEventListener("pointerdown", (event) => {
+      if (state.aodActive || state.saved.length < 2) return;
+      if (event.pointerType && event.pointerType !== "mouse" && event.isTrusted) return;
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      if (isInteractiveTarget(event.target)) return;
+      pointerGesture = {
+        id: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        axis: null,
+        valid: true,
+        mouse: event.pointerType === "mouse" || !event.pointerType,
+      };
+    });
+
+    window.addEventListener("pointermove", (event) => {
+      if (!pointerGesture || event.pointerId !== pointerGesture.id) return;
+      trackAxis(pointerGesture, event.clientX - pointerGesture.x, event.clientY - pointerGesture.y);
+    });
+
+    window.addEventListener("pointerup", (event) => {
+      if (!pointerGesture || event.pointerId !== pointerGesture.id) return;
+      const gesture = pointerGesture;
+      pointerGesture = null;
+      finish(gesture, event.clientX, event.clientY, { mouse: gesture.mouse });
+    });
+
+    window.addEventListener("pointercancel", (event) => {
+      if (pointerGesture && event.pointerId === pointerGesture.id) pointerGesture = null;
+    });
+  }
+
   function bindEvents() {
     els.splash.addEventListener("click", startSplash);
     els.splash.addEventListener("keydown", (event) => {
@@ -2321,10 +2838,22 @@
       tab.addEventListener("click", () => switchView(tab.dataset.view));
     });
     els.brandHome.addEventListener("click", () => switchView("home"));
-    els.browseSaved.addEventListener("click", () => switchView("library"));
-    els.libraryGoHome.addEventListener("click", () => switchView("home"));
+    els.browseSaved.addEventListener("click", () => {
+      switchView("library");
+      els.playlistUrl.focus({ preventScroll: true });
+    });
+    els.libraryFocusLoader?.addEventListener("click", () => {
+      els.playlistUrl.scrollIntoView({ behavior: "smooth", block: "center" });
+      els.playlistUrl.focus({ preventScroll: true });
+    });
 
     els.savedGrid.addEventListener("click", (event) => {
+      const addSong = event.target.closest("[data-add-song-to]");
+      if (addSong) {
+        event.stopPropagation();
+        openAddSongSheet(addSong.dataset.addSongTo);
+        return;
+      }
       const remove = event.target.closest("[data-remove-playlist]");
       if (remove) {
         event.stopPropagation();
@@ -2383,6 +2912,25 @@
     els.playlistShuffle.addEventListener("click", toggleShuffle);
     els.nowShuffle.addEventListener("click", toggleShuffle);
     els.shuffleAll.addEventListener("click", playCombinedShuffle);
+    els.addSongBtn?.addEventListener("click", () => openAddSongSheet(state.activePlaylist?.id));
+    els.playlistPrev?.addEventListener("click", () => stepPlaylist(-1));
+    els.playlistNext?.addEventListener("click", () => stepPlaylist(1));
+
+    els.addSongForm?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      els.addSongInput.blur();
+      runAddSongSearch(els.addSongInput.value);
+    });
+    els.addSongInput?.addEventListener("input", () => {
+      if (els.addSongStatus.hidden === false && els.addSongStatus.textContent === "No songs found. Try another search.") {
+        setAddSongStatus("");
+      }
+    });
+    els.addSongResults?.addEventListener("click", (event) => {
+      const row = event.target.closest("[data-add-result-index]");
+      if (!row || row.disabled) return;
+      addSongResultToPlaylist(Number(row.dataset.addResultIndex));
+    });
 
     els.searchForm.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -2395,6 +2943,7 @@
     };
     els.searchInput.addEventListener("input", handleSearchTyping);
     els.searchInput.addEventListener("search", handleSearchTyping);
+    bindHomeSwipe();
     els.loadedMatchList.addEventListener("click", (event) => {
       const row = event.target.closest("[data-loaded-match-index]");
       if (!row) return;
@@ -2435,7 +2984,12 @@
     document.addEventListener("click", (event) => {
       const close = event.target.closest("[data-close]");
       if (!close) return;
-      closeSheet(close.dataset.close === "queue" ? els.queueLayer : els.nowLayer);
+      const target = close.dataset.close === "queue"
+        ? els.queueLayer
+        : close.dataset.close === "add-song"
+          ? els.addSongLayer
+          : els.nowLayer;
+      closeSheet(target);
     });
     document.addEventListener("keydown", (event) => {
       // Blackout mode is pocket-safe: only its dedicated Exit button leaves.
@@ -2470,9 +3024,17 @@
       if (!window.confirm("Remove every saved playlist from this device?")) return;
       state.saved = [];
       state.lastPlaylistId = null;
+      state.activePlaylist = null;
+      state.addSongTargetId = null;
       safeWrite(STORAGE.last, null);
+      if (state.mode === "playlist" && !state.currentTrack) {
+        state.queue = [];
+        state.index = -1;
+      }
       persistSaved();
+      renderPlaylist();
       renderSaved();
+      updateTrackRows();
       toast("Saved playlists cleared.");
     });
 
@@ -2499,7 +3061,7 @@
 
   function registerServiceWorker() {
     if (!("serviceWorker" in navigator) || window.location.protocol === "file:") return;
-    navigator.serviceWorker.register("/sw.js?v=4").catch(() => {
+    navigator.serviceWorker.register("/sw.js?v=6").catch(() => {
       // The app remains fully usable without offline caching.
     });
   }

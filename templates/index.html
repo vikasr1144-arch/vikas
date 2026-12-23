@@ -12,11 +12,11 @@
   <title>VIKAS — Music</title>
   <link rel="icon" href="/static/logo.jpg" type="image/jpeg">
   <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
-  <link rel="manifest" href="/manifest.json?v=4">
+  <link rel="manifest" href="/manifest.json?v=6">
   <link rel="preconnect" href="https://www.youtube.com">
   <link rel="preconnect" href="https://i.ytimg.com">
   <link rel="preconnect" href="https://i.scdn.co">
-  <link rel="stylesheet" href="/static/css/app.css?v=4">
+  <link rel="stylesheet" href="/static/css/app.css?v=6">
 </head>
 <body class="splash-open">
   <svg class="svg-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -36,6 +36,7 @@
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4.5 19.5h15"/></symbol>
     <symbol id="i-spotify" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M7.3 9.2c3.2-.9 6.5-.5 9.4 1"/><path d="M7.8 12.3c2.6-.7 5.3-.3 7.6.8"/><path d="M8.3 15.2c2-.5 4-.2 5.8.6"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></symbol>
   </svg>
 
   <div class="splash" id="splash" role="button" tabindex="0" aria-label="Tap to start VIKAS">
@@ -75,60 +76,52 @@
     </header>
 
     <main class="app-main" id="app-main">
-      <section class="view" id="view-home" aria-labelledby="home-title">
-        <header class="page-head">
-          <p class="eyebrow">Playlist</p>
-          <h1 id="home-title">Play a playlist</h1>
-          <p class="lede">Paste a public Spotify link. VIKAS plays exactly what’s on it.</p>
-        </header>
-
-        <form class="loader-card" id="playlist-form" novalidate>
-          <label class="sr-only" for="playlist-url">Public Spotify playlist link</label>
-          <div class="input-row">
-            <span class="input-icon" aria-hidden="true"><svg><use href="#i-spotify"/></svg></span>
-            <input id="playlist-url" name="url" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste a Spotify playlist link">
-            <button class="input-clear" id="clear-playlist-url" type="button" aria-label="Clear link" hidden>
-              <svg><use href="#i-close"/></svg>
-            </button>
-            <button class="btn btn-primary" id="load-playlist-btn" type="submit">
-              <span class="btn-label">Load</span>
-              <span class="spinner" aria-hidden="true" hidden></span>
-            </button>
-          </div>
-          <p class="form-note">Public playlists only. Audio is matched and streamed through YouTube.</p>
-          <p class="form-error" id="playlist-error" role="alert" hidden></p>
-        </form>
-
-        <section class="panel playlist-panel" id="active-playlist" aria-labelledby="playlist-name" hidden>
-          <div class="playlist-head">
-            <div class="cover-frame playlist-cover-frame">
-              <span class="cover-fallback" aria-hidden="true">V</span>
-              <img class="playlist-cover" id="playlist-cover" alt="" onerror="this.style.display='none';this.dataset.failed='1'">
-            </div>
-            <div class="playlist-copy">
-              <p class="eyebrow">Now loaded</p>
-              <h2 id="playlist-name">Playlist</h2>
-              <p class="playlist-meta" id="playlist-meta">0 tracks</p>
-              <div class="playlist-actions">
-                <button class="btn btn-primary" id="playlist-play" type="button">
-                  <svg class="btn-icon"><use href="#i-play"/></svg>
-                  <span>Play</span>
+      <section class="view view-home" id="view-home" aria-label="Current playlist">
+        <div class="playlist-stage" id="active-playlist" hidden>
+          <header class="home-hero" id="home-hero">
+            <div class="hero-glow" aria-hidden="true"></div>
+            <div class="hero-topline">
+              <p class="eyebrow" id="playlist-eyebrow">Playlist</p>
+              <div class="home-pager" id="home-pager" hidden>
+                <button class="icon-btn compact home-pager-btn" id="playlist-prev" type="button" aria-label="Previous playlist" title="Previous playlist">
+                  <svg><use href="#i-prev"/></svg>
                 </button>
-                <button class="btn btn-quiet" id="playlist-shuffle" type="button" aria-pressed="false">
-                  <svg class="btn-icon"><use href="#i-shuffle"/></svg>
-                  <span>Shuffle</span>
+                <span class="home-pager-count" id="playlist-position" aria-live="polite">1 / 1</span>
+                <button class="icon-btn compact home-pager-btn" id="playlist-next" type="button" aria-label="Next playlist" title="Next playlist">
+                  <svg><use href="#i-next"/></svg>
                 </button>
               </div>
             </div>
-          </div>
-          <ol class="track-list" id="track-list" aria-label="Playlist tracks"></ol>
-        </section>
+            <div class="hero-body">
+              <div class="hero-collage" id="playlist-collage" aria-hidden="true"></div>
+              <div class="hero-copy">
+                <h1 id="playlist-name">Playlist</h1>
+                <p class="playlist-meta" id="playlist-meta">0 tracks</p>
+                <div class="playlist-actions">
+                  <button class="btn btn-primary hero-btn" id="playlist-play" type="button">
+                    <svg class="btn-icon"><use href="#i-play"/></svg>
+                    <span>Play</span>
+                  </button>
+                  <button class="btn hero-btn hero-shuffle" id="playlist-shuffle" type="button" aria-pressed="false">
+                    <svg class="btn-icon"><use href="#i-shuffle"/></svg>
+                    <span>Shuffle</span>
+                  </button>
+                  <button class="btn hero-btn hero-add" id="add-song-btn" type="button" aria-label="Add a song to this playlist">
+                    <span>+ Add Song</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+            <p class="swipe-hint" id="swipe-hint" hidden>Swipe left or right to switch playlists</p>
+          </header>
+          <ol class="track-list home-track-list" id="track-list" aria-label="Playlist tracks"></ol>
+        </div>
 
-        <section class="empty-state" id="home-empty">
+        <section class="empty-state home-empty" id="home-empty">
           <span class="empty-icon"><svg><use href="#i-music"/></svg></span>
           <h2>No playlist loaded</h2>
-          <p>Paste a link above, or open something you saved earlier.</p>
-          <button class="btn btn-quiet" id="browse-saved" type="button">Browse saved playlists</button>
+          <p>Open Library to paste a public Spotify playlist link. It will appear here on Home.</p>
+          <button class="btn btn-quiet" id="browse-saved" type="button">Go to Library</button>
         </section>
       </section>
 
@@ -166,8 +159,27 @@
         <header class="page-head">
           <p class="eyebrow">Library</p>
           <h1 id="library-title">Saved playlists</h1>
-          <p class="lede">Playlists you paste are saved on this device.</p>
+          <p class="lede">Paste a public Spotify playlist link to load it. Playlists are saved on this device.</p>
         </header>
+
+        <form class="loader-card library-loader" id="playlist-form" novalidate>
+          <p class="loader-title">Load Playlist</p>
+          <label class="sr-only" for="playlist-url">Public Spotify playlist link</label>
+          <div class="input-row">
+            <span class="input-icon" aria-hidden="true"><svg><use href="#i-spotify"/></svg></span>
+            <input id="playlist-url" name="url" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste a Spotify playlist link">
+            <button class="input-clear" id="clear-playlist-url" type="button" aria-label="Clear link" hidden>
+              <svg><use href="#i-close"/></svg>
+            </button>
+            <button class="btn btn-primary" id="load-playlist-btn" type="submit">
+              <span class="btn-label">Load Playlist</span>
+              <span class="spinner" aria-hidden="true" hidden></span>
+            </button>
+          </div>
+          <p class="form-note">Public playlists only. Audio is matched and streamed through YouTube.</p>
+          <p class="form-error" id="playlist-error" role="alert" hidden></p>
+        </form>
+
         <div class="library-toolbar">
           <span id="library-count">0 playlists</span>
           <button class="text-btn" id="clear-saved" type="button" hidden>Clear all</button>
@@ -180,8 +192,8 @@
         <div class="empty-state" id="library-empty">
           <span class="empty-icon"><svg><use href="#i-library"/></svg></span>
           <h2>Nothing saved yet</h2>
-          <p>Load a playlist from Home and it will show up here.</p>
-          <button class="btn btn-quiet" id="library-go-home" type="button">Load a playlist</button>
+          <p>Paste a Spotify playlist link above to load it. It will show up here and on Home.</p>
+          <button class="btn btn-quiet" id="library-focus-loader" type="button">Load Playlist</button>
         </div>
         <section class="about-card">
           <div>
@@ -326,6 +338,38 @@
     </section>
   </div>
 
+  <div class="sheet-layer" id="add-song-layer" hidden>
+    <div class="sheet-backdrop" data-close="add-song"></div>
+    <section class="sheet add-song-sheet" role="dialog" aria-modal="true" aria-labelledby="add-song-title">
+      <div class="sheet-grab" aria-hidden="true"></div>
+      <header class="sheet-top">
+        <button class="icon-btn" type="button" data-close="add-song" aria-label="Close add song">
+          <svg><use href="#i-chevron-down"/></svg>
+        </button>
+        <span class="sheet-label" id="add-song-title">Add Song</span>
+        <span class="sheet-spacer"></span>
+      </header>
+      <div class="add-song-body">
+        <p class="add-song-target" id="add-song-target">Add a song to this playlist</p>
+        <form class="search-form add-song-form" id="add-song-form" novalidate>
+          <span class="search-icon" aria-hidden="true"><svg><use href="#i-search"/></svg></span>
+          <label class="sr-only" for="add-song-input">Search for a song to add</label>
+          <input id="add-song-input" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Search songs or artists">
+          <button class="search-submit" id="add-song-submit" type="submit" aria-label="Search songs to add">
+            <svg><use href="#i-search"/></svg>
+          </button>
+        </form>
+        <p class="add-song-status" id="add-song-status" role="status" hidden></p>
+        <div class="result-list add-song-results" id="add-song-results" aria-live="polite"></div>
+        <div class="empty-state add-song-empty" id="add-song-empty">
+          <span class="empty-icon"><svg><use href="#i-plus"/></svg></span>
+          <h2>Find a song to add</h2>
+          <p>Search by song or artist, then tap a result to append it to this playlist.</p>
+        </div>
+      </div>
+    </section>
+  </div>
+
   <div class="aod-overlay" id="aod-overlay" hidden role="dialog" aria-modal="true" aria-label="Blackout mode">
     <div class="aod-bar">
       <button class="aod-exit" id="aod-exit" type="button" aria-label="Exit blackout mode">Exit</button>
@@ -360,6 +404,6 @@
   <noscript>
     <div class="noscript">VIKAS needs JavaScript for playback.</div>
   </noscript>
-  <script src="/static/js/app.js?v=4" defer></script>
+  <script src="/static/js/app.js?v=6" defer></script>
 </body>
 </html>
